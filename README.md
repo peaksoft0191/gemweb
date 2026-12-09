@@ -2,7 +2,7 @@
 
 Generate images with Nano Banana through your own signed-in Gemini website account, from the
 command line or as an MCP server. It drives the Gemini web app the way the browser does, using a
-locally patched copy of the Gemini-API library.
+modified copy of the Gemini-API library, included in `gemini_webapi/`.
 
 A small Chrome extension keeps the sign-in fresh. It hands Chrome's own Gemini cookies to gemweb
 on the same PC whenever Chrome refreshes them, so you don't have to copy cookies by hand.
@@ -32,30 +32,29 @@ plan's allowance; use it at your own risk and within Google's terms.
 gemweb.py                     the tool
 chrome/extension/             the Chrome extension (load it unpacked)
 chrome/host/                  the extension's local helper (native messaging host)
-patches/                      the changes gemweb needs in Gemini-API
+gemini_webapi/                the Gemini-API library, modified for gemweb (AGPL-3.0)
 tests/                        offline test suites (fake clients, no network) and one live check
 ```
 
 ## Setup
 
-### 1. The patched Gemini-API library
+### 1. The library's venv
 
-gemweb runs Gemini-API at commit `f14269a` with gemweb's changes applied. All of them are in
-`patches/gemini-webapi-gemweb.patch`.
+The modified library is already in `gemini_webapi/`. Give it its own venv: the first `pip` line
+installs the dependencies from `requirements.lock`, checked against their hashes, and the last
+line points the venv at the library's `src` folder (nothing is built or downloaded for it).
 
 ```powershell
-git clone https://github.com/HanaokaYuzu/Gemini-API gemini_webapi
 cd gemini_webapi
-git checkout f14269a
-git apply ..\patches\gemini-webapi-gemweb.patch
 python -m venv .venv
 .venv\Scripts\python -m pip install --require-hashes -r requirements.lock
-.venv\Scripts\python -m pip install --no-deps -e .
+.venv\Scripts\python -c "import pathlib, sysconfig; pathlib.Path(sysconfig.get_paths()['purelib'], 'gemini_webapi.pth').write_text(str(pathlib.Path('src').resolve()))"
 cd ..
 ```
 
-Clone it into a folder named `gemini_webapi` next to `gemweb.py` (as above), or anywhere else and
-set `GEMWEB_LIBRARY` to that folder (see [Settings](#settings)).
+The venv remembers where the folder is. To keep the library somewhere else, move the
+`gemini_webapi` folder, delete its `.venv`, repeat the steps above in the new place, and set
+`GEMWEB_LIBRARY` to it (see [Settings](#settings)).
 
 ### 2. The sign-in
 
@@ -133,7 +132,7 @@ line needs `--direct` for that.
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `GEMWEB_LIBRARY` | `gemini_webapi` next to `gemweb.py` | where the patched Gemini-API clone is |
+| `GEMWEB_LIBRARY` | `gemini_webapi` next to `gemweb.py` | where the Gemini-API library is |
 | `GEMWEB_PRIVATE` | `%USERPROFILE%\.gemini_webapi_private` | where cookies, settings and logs are kept |
 
 Set them as user environment variables (`setx GEMWEB_PRIVATE "D:\gemweb-private"`, or System
@@ -161,5 +160,6 @@ check: it generates real images on your account.
 
 No license has been chosen for gemweb yet.
 
-gemweb builds on [Gemini-API](https://github.com/HanaokaYuzu/Gemini-API), which is licensed
-under AGPL-3.0. `patches/gemini-webapi-gemweb.patch` is a change to that project.
+`gemini_webapi/` is a modified copy of [Gemini-API](https://github.com/HanaokaYuzu/Gemini-API),
+licensed under AGPL-3.0 (its `LICENSE` is in that folder). What was changed is listed in
+`gemini_webapi/GEMWEB_CHANGES.md`.

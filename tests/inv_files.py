@@ -1788,7 +1788,7 @@ def cookie_writers():
     violating = facts["writes while COOKIE_LOCK is held"] or facts["new sign-in B replaced by old session A"]
     if own_ok and not (hands_file and violating):
         return "PROVED", f"all writers conform: {own}"
-    return "COUNTEREXAMPLE", (f"input=cli.py _persist_cookies(real function of the vetted clone) on a scratch cookies.json: "
+    return "COUNTEREXAMPLE", (f"input=cli.py _persist_cookies(real function of the library) on a scratch cookies.json: "
                               f"{facts}. gemweb passes the file to it for {len(passthrough)} of {len(calls)} passthrough "
                               f"commands tried (models, ask, list, read, download) with --cookies-json and without "
                               f"--no-persist: {hands_file} (cli.py has that flag: {has_flag}). gemweb's own two writers "

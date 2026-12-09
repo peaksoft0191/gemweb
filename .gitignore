@@ -1,8 +1,8 @@
 __pycache__/
 *.pyc
 
-# the patched library clone and its venv (built from patches/, see README)
-gemini_webapi/
+# the library's venv (created during setup, see README)
+gemini_webapi/.venv/
 
 # written by `gemweb.py chrome-setup` with this PC's paths
 chrome/host/run_host.bat

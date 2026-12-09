@@ -2,9 +2,8 @@
 """gemweb: Nano Banana images through your own signed-in Gemini website account.
 
 What it runs
-  The Gemini-API library at commit f14269a with gemweb's patches applied (full Cookie header,
-  Neon/Carbon tool flag, account routing, Images tool, original downloads), with its
-  dependencies hash-locked
+  A modified copy of the Gemini-API library (full Cookie header, Neon/Carbon tool flag, account
+  routing, Images tool, original downloads), with its dependencies hash-locked
   (requirements.lock) in its own .venv. Where: GEMWEB_LIBRARY if set, else a gemini_webapi folder
   next to this file.
 
@@ -24,6 +23,7 @@ Files (all in this folder)
   gemweb.py            this tool
   chrome/extension     the Chrome extension that keeps the sign-in fresh (Load unpacked: this folder)
   chrome/host          its helper, registered by chrome-setup
+  gemini_webapi        the modified Gemini-API library (AGPL-3.0) and its .venv
   tests                the test suites
 
 Usage
@@ -68,14 +68,14 @@ import time
 from pathlib import Path
 
 def library_root():
-    """The patched Gemini-API clone: GEMWEB_LIBRARY, else the gemini_webapi folder next to this file."""
+    """The modified Gemini-API library: GEMWEB_LIBRARY, else the gemini_webapi folder next to this file."""
     if os.environ.get("GEMWEB_LIBRARY"):
         return Path(os.environ["GEMWEB_LIBRARY"]).expanduser()
     return Path(__file__).resolve().parent / "gemini_webapi"
 
 
-LIBRARY_MISSING = ("the patched Gemini-API library is not set up: {venv} is missing. Clone and patch it "
-                   "into a gemini_webapi folder next to gemweb.py, or set GEMWEB_LIBRARY (README, Setup step 1)")
+LIBRARY_MISSING = ("the Gemini-API library is not set up: {venv} is missing. Create its venv in the "
+                   "gemini_webapi folder next to gemweb.py, or set GEMWEB_LIBRARY (README, Setup step 1)")
 
 
 ROOT = library_root()
