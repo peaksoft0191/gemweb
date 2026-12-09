@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "gemweb sign-in feed",
+  "version": "1.1",
+  "description": "Keeps gemweb's saved Gemini sign-in in step with this Chrome profile. Sends it only to the gemweb helper on this PC (native messaging), never over the network.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqt9N9H496xf/iZgD0gOeup9Y13SDuKxCnHWZZHGGyJmlrdKCiadXeueus+7qh6rygC6oxfkwp7jkOqw/JFkQGKVagBwQl81FWb6/s6Ig7i0hTWavoOLJyVa64WFJjz33qIPkKQ9O/L2jOLyTcl9lbLIQ2UBMOQw4uZHw+GHytorHUQrDQdA/TrIorT10AwcIgmxLBSmpUogiSBJW7T/3JVg+kss6Q5ZJ8+/FSL6F9R/Js+8L5sd0QGBYGNfBfiNbiCE1JyNkdRS5qMr6+80qhl0k6JTBX0dAYIFh2YrLgocMDkmOT1vvdjSCQPf5LVIzdfWiAtofZoULzVYz6o6BJQIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "cookies",
+    "nativeMessaging",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "*://gemini.google.com/*",
+    "*://google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "gemweb sign-in feed",
+    "default_popup": "popup.html"
+  }
+}

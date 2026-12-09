@@ -1,0 +1,19 @@
+__pycache__/
+*.pyc
+
+# the patched library clone and its venv (built from patches/, see README)
+gemini_webapi/
+
+# written by `gemweb.py chrome-setup` with this PC's paths
+chrome/host/run_host.bat
+chrome/host/com.gemweb.cookies.json
+
+# image output and test leftovers
+gemini_web_images/
+tests/*_out/
+tests/*_private/
+
+# never commit a sign-in
+cookies.json
+*.cookies.txt
+.gemini_webapi_private/

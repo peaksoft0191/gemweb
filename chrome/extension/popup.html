@@ -1,0 +1,34 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>gemweb sign-in feed</title>
+<style>
+  body { font: 13px/1.45 system-ui, sans-serif; margin: 0; padding: 14px 16px; width: 280px; color: #1d1d1f; }
+  h1 { font-size: 14px; margin: 0 0 8px; }
+  #state { font-weight: 600; }
+  #state.ok { color: #1e7e34; }
+  #state.bad { color: #c0392b; }
+  #detail { color: #555; margin: 4px 0 12px; word-wrap: break-word; }
+  button { font: inherit; padding: 5px 12px; border: 1px solid #888; border-radius: 4px; background: #fff; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  p.note { color: #777; font-size: 12px; margin: 12px 0 0; }
+  h2 { font-size: 13px; margin: 16px 0 6px; padding-top: 12px; border-top: 1px solid #ddd; }
+  .row { display: flex; gap: 6px; }
+  select { flex: 1; min-width: 0; font: inherit; padding: 4px; border: 1px solid #888; border-radius: 4px; background: #fff; }
+  #look { padding: 4px 8px; }
+  #acct-note { color: #555; margin: 6px 0 0; word-wrap: break-word; }
+  #acct-note.ok { color: #1e7e34; }
+  #acct-note.bad { color: #c0392b; }
+</style></head>
+<body>
+  <h1>gemweb sign-in feed</h1>
+  <div id="state">No hand-over yet</div>
+  <div id="detail"></div>
+  <button id="send">Send now</button>
+  <h2>Account gemweb uses</h2>
+  <div class="row">
+    <select id="account" disabled><option>Loading accounts</option></select>
+    <button id="look" title="Look up the accounts again">Refresh</button>
+  </div>
+  <div id="acct-note"></div>
+  <p class="note">Sends this profile's Gemini sign-in to gemweb on this PC only. To fill the account menu, gemweb opens gemini.google.com with that sign-in (at most once a day, or when you click Refresh).</p>
+  <script src="popup.js"></script>
+</body></html>
