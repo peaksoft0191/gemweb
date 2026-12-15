@@ -1,4 +1,5 @@
 import asyncio, sys, shutil, os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
 os.environ["GEMWEB_PRIVATE"] = str(__import__("pathlib").Path(__file__).resolve().parent / "q_private")
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -48,14 +49,17 @@ async def main():
     ok = [("peak concurrency is 4", c.peak == 4), ("8 images saved", len(saved) == 8 == len(files)),
           ("unique names for same prompt", len({f.name for f in files}) == 8),
           ("2 failures isolated", len(failed) == 2),
-          ("files passed; native uses a saved chat then deletes it", all(x[1:3] == (["ref.png"], False) for x in c.seen) and len(getattr(c, "deleted", [])) == 9),
+          ("files passed; native uses a temporary chat and deletes nothing", all(x[1:3] == (["ref.png"], True) for x in c.seen) and not getattr(c, "deleted", [])),
           ("no image_tool unless asked", all("image_tool" not in x[3] for x in c.seen))]
     c2 = Client(); await gemweb.run_queue(c2, ["a"] * 5, 2, out, None, True, Img, echo=False); ok.append(("parallel=2 respected", c2.peak == 2))
     c3 = Client(); await gemweb.run_queue(c3, ["a"] * 6, 9, out, None, True, Img, echo=False); ok.append(("cap at 4 even if asked 9", c3.peak == 4))
     # direct mode wraps the prompt; image_tool passes through; file slug uses the user's prompt
     c4 = Client(); tool = {"aspect": "16:9", "format": "image"}
     s4, _, _ = await gemweb.run_queue(c4, ["a red kite"], 1, out, None, True, Img, image_tool=tool, direct=True, echo=False)
-    ok.append(("direct wraps prompt word for word", c4.seen[0][0] == gemweb.DIRECT_WRAPPER.format(prompt="a red kite")))
+    # word for word = the no-think template with one numbered line (USER_DECISIONS 14, 15)
+    ok.append(("direct sends the no-think template word for word",
+               c4.seen[0][0] == gemweb.build_batch_message([{"prompt": "a red kite", "aspect": "16:9"}])
+               and c4.seen[0][0].startswith(gemweb.BATCH_PREFIX.format(n=1)) and '1 "a red kite' in c4.seen[0][0]))
     ok.append(("image_tool forwarded", c4.seen[0][3].get("image_tool") == tool))
     ok.append(("slug from user prompt, not wrapper", Path(s4[0]).name.startswith("a_red_kite_")))
     # rendered-prompt finder and GIF finder on synthetic turn data
@@ -80,4 +84,5 @@ async def main():
         ok.append(("gif+1k rejected", True))
     for n, v in ok: print(("PASS " if v else "FAIL ") + n)
     print(f"{sum(v for _, v in ok)}/{len(ok)} passed")
-asyncio.run(main())
+    return all(v for _, v in ok)
+sys.exit(0 if asyncio.run(main()) else 1)

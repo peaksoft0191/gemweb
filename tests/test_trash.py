@@ -1,10 +1,12 @@
-"""The delete list for working chats, the janitor that works it off, and the eager pool start.
-Fake clients only: no network, and the private folder is a fresh temp folder."""
+"""The legacy delete list for working chats (older gemweb versions left it; new runs use temporary
+chats and add nothing), the janitor that drains it on the pool's own idle connections, and the eager
+pool start. Fake clients only: no network, and the private folder is a fresh temp folder."""
 import asyncio
 import contextlib
 import io
 import json
 import os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
 import shutil
 import sys
 import tempfile
@@ -250,66 +252,92 @@ async def main():
     gemweb.trash_done("mine")
     check("trash_done removes the marker", not gemweb.trash_path("mine").exists())
 
-    # ---- the janitor: deletes on a connection of its own
+    old = gemweb.TRASH_SWEEP_AGE + 100
+
+    # ---- new runs: temporary chats, nothing on the list, nothing deleted
     reset()
     pool = await gemweb.Pool(1).start()
-    check("Pool.start creates the janitor; it opens no connection until there is a chat to delete",
-          isinstance(pool.janitor, gemweb.Janitor) and pool.janitor.client is None and len(MADE) == 1)
+    check("Pool.start creates the janitor; it has no connection of its own and schedules nothing at start",
+          isinstance(pool.janitor, gemweb.Janitor) and pool.janitor.client is None and len(MADE) == 1
+          and not pool.janitor.tasks)
     saved, failed, notes = await rq(pool, ["a", "b"])
-    left = await pool.janitor.drain(10)
-    made = list(CIDS)
-    check("the chat is on the delete list before the download step", len(GETS) == 2 and all(GETS), str(GETS))
-    check("the marker is removed after a successful delete",
-          left == [] and listed() == [] and files() == [] and len(saved) == 2 and not failed and not notes,
-          str((left, files(), notes)))
-    check("exactly the chats this run made were deleted, each once",
-          sorted(c for _, c in DELETES) == sorted(DONE) == sorted(made) and len(made) == 2, str(DELETES))
-    jan = pool.janitor.client
-    check("deletes run on the janitor's own connection, never on a job's",
-          jan is not None and jan not in pool.clients and {i for i, _ in DELETES} == {jan.idx}
-          and jan.given == {PSID: "A", TS: "t", "X-CONN0": "1"}, str(getattr(jan, "given", None)))
-    check("the janitor's connection takes part in the session refresh",
-          pool.all_clients() == pool.clients + [jan])
+    check("a native run sends temporary=True and leaves no marker, deletes nothing",
+          len(saved) == 2 and not failed and not notes and [t for _, t in MADE[0].sent] == [True, True]
+          and files() == [] and not DELETES and not (set(CIDS) & LISTED), str((MADE[0].sent, files(), DELETES)))
+    await rq(pool, ["keep"], temporary=False)
+    await rq(pool, ["one k"], size="1k")
+    await rq(pool, ["two k"], size="2k")
+
+    async def gif_links(client, cid, wait=None):
+        return ["https://lh3.googleusercontent.com/gg/anim"]
+    with patched(gemweb, "fetch_gifs", gif_links):
+        gif_saved, _, _ = await rq(pool, ["a gif"], image_tool={"aspect": None, "format": "gif"})
     clients = list(pool.clients)
     await pool.close()
-    stored = json.loads(gemweb.COOKIES.read_text(encoding="utf-8"))["cookies"]
-    check("Pool.close closes the pool's connections and the janitor's, once each",
-          all(c.closed == 1 for c in clients + [jan]) and pool.janitor.client is None)
-    check("the janitor's cookie jar is never saved (a pool connection's is)",
-          f"X-CONN{jan.idx}" not in stored and "X-CONN0" in stored, str(sorted(stored)))
-
-    # ---- a failed delete: the marker stays and counts the try
-    reset(delete="fail")
-    pool = await gemweb.Pool(1).start()
-    saved, failed, notes = await rq(pool, ["a"])
-    left = await pool.janitor.drain(10)
-    cid = MADE[0].last_cid
-    check("a failed delete keeps the marker and bumps its tries; the job itself is saved",
-          left == [cid] and listed() == [cid] and tries(cid) == 1 and len(saved) == 1 and not failed,
-          str((left, files())))
-    await pool.close()
-    reset(delete="fail")
-    with patched(GWI, "GeneratedImage", Img):
-        saved, failed, notes = await gemweb.generate_jobs(["a", "b"], OUT, parallel=1, echo=False)
-    want = "2 working chat(s) could not be removed yet; gemweb retries on its next run"
-    check("generate_jobs waits for its deletes and says how many are left", notes == [want] and len(saved) == 2,
-          str(notes))
+    check("--keep-chat, 1k, 2k and GIF runs create no marker and delete nothing either, and close opens nothing",
+          files() == [] and not DELETES and len(gif_saved) == 1 and len(MADE) == 1
+          and all(c.closed == 1 for c in clients), str((files(), DELETES)))
+    reset()
+    c = FakeGC()
+    saved, failed, notes = await rq(c, ["a", "b"])
+    check("a bare client (no pool, no janitor) deletes nothing and leaves no marker",
+          len(saved) == 2 and not DELETES and files() == [] and not notes and len(MADE) == 1, str((DELETES, notes)))
     reset()
     with patched(GWI, "GeneratedImage", Img):
         saved, failed, notes = await gemweb.generate_jobs(["a", "b"], OUT, parallel=2, echo=False)
-    check("generate_jobs with working deletes leaves nothing behind and adds no note",
-          notes == [] and files() == [] and len(DONE) == 2 and all(c.closed == 1 for c in MADE), str(notes))
+    check("generate_jobs with an empty delete list adds no note and sends no delete",
+          notes == [] and files() == [] and not DELETES and len(saved) == 2 and all(c.closed == 1 for c in MADE),
+          str(notes))
 
-    # ---- a job never waits for its delete
-    reset(delete="hold", hold=asyncio.Event())
+    # ---- the legacy list: drained on the pool's own connections when the pool closes
+    reset()
+    seed("old1", age=old)
+    seed("old2", age=old)
     pool = await gemweb.Pool(1).start()
-    saved, failed, notes = await rq(pool, ["a", "b", "c"])
+    saved, failed, notes = await rq(pool, ["a"])
+    check("the legacy list is not touched while the run's jobs go (no delete before the close)",
+          len(saved) == 1 and not DELETES and listed() == ["old1", "old2"], str(DELETES))
+    clients = list(pool.clients)
+    await pool.close()
+    check("at the close the old chats are deleted on the pool's own connection: no sign-in of its own",
+          sorted(DONE) == ["old1", "old2"] and {i for i, _ in DELETES} == {clients[0].idx} and len(MADE) == 1
+          and files() == [] and pool.janitor.client is None and all(c.closed == 1 for c in clients),
+          str((DELETES, len(MADE), files())))
+    check("the janitor never takes part in the session refresh (it has no connection)",
+          pool.all_clients() == pool.clients)
+
+    # ---- a failed legacy delete: the marker stays and counts the try
+    reset(delete="fail")
+    seed("f1", age=old)
+    pool = await gemweb.Pool(1).start()
+    pool.janitor.sweep()
+    left = await pool.janitor.drain(10)
+    check("a failed delete keeps the marker and bumps its tries",
+          left == ["f1"] and listed() == ["f1"] and tries("f1") == 1, str((left, files())))
+    pool.patient = False  # nothing more at the close
+    await pool.close()
+    reset(delete="fail")
+    seed("g1", age=old)
+    seed("g2", age=old)
+    with patched(GWI, "GeneratedImage", Img):
+        saved, failed, notes = await gemweb.generate_jobs(["a", "b"], OUT, parallel=1, echo=False)
+    want = "2 old working chat(s) could not be removed yet; gemweb retries on its next run"
+    check("generate_jobs drains the legacy list at its close and says how many are left", notes == [want]
+          and len(saved) == 2, str(notes))
+
+    # ---- one delete at a time, never twice, drain reports what is left
+    reset(delete="hold", hold=asyncio.Event())
+    for c in ("h1", "h2", "h3"):
+        seed(c, age=old)
+    pool = await gemweb.Pool(2).start()
+    pool.janitor.sweep()
     await asyncio.sleep(0.1)
     cids = listed()
-    check("a job's connection is free again before its delete finishes",
-          len(saved) == 3 and pool.free.qsize() == 1 and not DONE and len(cids) == 3, str((len(saved), DONE)))
     check("one delete runs at a time (a failed request closes the connection under any other)",
-          STATE["peak"] == 1 and len(DELETES) == 1, str(STATE))
+          STATE["peak"] == 1 and len(DELETES) == 1 and len(cids) == 3, str(STATE))
+    saved, failed, notes = await rq(pool, ["job while a delete hangs"])
+    check("a job runs on the other connection while a legacy delete hangs on one",
+          len(saved) == 1 and not failed, str(failed))
     before = dict(pool.janitor.tasks)
     for c in cids:
         pool.janitor.schedule(c)
@@ -325,36 +353,35 @@ async def main():
           and sorted(c for _, c in DELETES) == cids, str((left, DELETES)))
     await pool.close()
 
-    # ---- a run that was killed between the generation and the delete
-    reset(delete="hold", hold=asyncio.Event())
-    pool = await gemweb.Pool(1).start()
-    await rq(pool, ["a"])
-    await asyncio.sleep(0.1)
-    cid = MADE[0].last_cid
-    for t in list(pool.janitor.tasks.values()):  # the process dies here: nothing gets to finish
-        t.cancel()
-    await asyncio.sleep(0.05)
-    check("a killed run leaves the chat on the delete list", listed() == [cid] and not DONE and tries(cid) == 0)
-    reset_keep = gemweb.trash_path(cid).read_text(encoding="utf-8")
+    # ---- jobs go first: the janitor only takes an idle connection no job waits for
     reset()
-    gemweb.TRASH_DIR.mkdir(parents=True, exist_ok=True)
-    gemweb.trash_path(cid).write_text(reset_keep, encoding="utf-8")
+    seed("idle1", age=old)
     pool = await gemweb.Pool(1).start()
+    order = []
+    first_in, first_out = asyncio.Event(), asyncio.Event()
+
+    async def job(name, hold=None):
+        async with pool.acquire():
+            order.append(name)
+            if hold is not None:
+                first_in.set()
+                await hold.wait()
+    j1 = asyncio.ensure_future(job("job1", first_out))
+    await first_in.wait()
+    pool.janitor.sweep()               # wants the one connection, which job1 holds
+    await asyncio.sleep(0.05)
+    j2 = asyncio.ensure_future(job("job2"))  # a second job queues up behind job1
+    await asyncio.sleep(0.05)
+    first_out.set()
+    await asyncio.gather(j1, j2)
+    check("while a job waits for the connection the janitor sends nothing", not DELETES, str(DELETES))
     await pool.janitor.drain(10)
-    check("the next pool leaves a chat younger than TRASH_SWEEP_AGE alone (a job may still use it)",
-          not DELETES and listed() == [cid])
-    await pool.close()
-    seed(cid, age=gemweb.TRASH_SWEEP_AGE + 100)
-    pool = await gemweb.Pool(1).start()
-    started = len(pool.janitor.tasks)
-    left = await pool.janitor.drain(10)
-    check("the next pool deletes it once it is old enough, without start() waiting for that",
-          started == 1 and left == [] and DONE == [cid] and files() == [], str((started, left, DONE)))
+    check("a job that waits for a connection gets it before the janitor; the delete runs once the pool is idle",
+          order == ["job1", "job2"] and DONE == ["idle1"] and files() == [], str((order, DONE)))
     await pool.close()
 
     # ---- what a sweep takes and what it leaves
     reset()
-    old = gemweb.TRASH_SWEEP_AGE + 100
     seed("old1", age=old)
     seed("old2", age=old, tries=gemweb.TRASH_MAX_TRIES - 1)
     seed("young", age=5)
@@ -365,6 +392,7 @@ async def main():
     gemweb.TRASH_DIR.joinpath("chat-renamed.json").write_text(json.dumps(moved), encoding="utf-8")
     kept = ["chat-junk.json", "chat-other.json", "chat-renamed.json", "chat-stuck.json", "chat-young.json"]
     pool = await gemweb.Pool(2).start()
+    pool.janitor.sweep()
     left = await pool.janitor.drain(10)
     check("sweep deletes the old chats of this account", sorted(DONE) == ["old1", "old2"] and left == [], str(DONE))
     check("sweep ignores young markers, other accounts, markers tried within the last day and files it did not write",
@@ -373,40 +401,11 @@ async def main():
     with contextlib.redirect_stdout(out):
         await gemweb.doctor([])
     line = [x for x in out.getvalue().splitlines() if "working chats" in x]
-    check("doctor adds one line: chats waiting, and how many are stuck",
-          line == [f"  [..] working chats waiting to be deleted: 2 (1 stuck after {gemweb.TRASH_MAX_TRIES} "
-                   "failed tries)"], str(line))
+    check("doctor adds one line: old chats waiting, how many are stuck, and that new runs add none",
+          line == [f"  [..] old working chats waiting to be deleted: 2 (1 stuck after {gemweb.TRASH_MAX_TRIES} "
+                   "failed tries; new runs use temporary chats and add none)"], str(line))
+    pool.patient = False
     await pool.close()
-
-    # ---- runs that make no working chat never touch the list
-    reset()
-    pool = await gemweb.Pool(1).start()
-    await rq(pool, ["keep"], temporary=False)
-    await rq(pool, ["one k"], size="1k")
-    await rq(pool, ["two k"], size="2k")
-
-    async def gif_links(client, cid, wait=None):
-        return ["https://lh3.googleusercontent.com/gg/anim"]
-    with patched(gemweb, "fetch_gifs", gif_links):
-        gif_saved, _, _ = await rq(pool, ["a gif"], image_tool={"aspect": None, "format": "gif"})
-    await pool.janitor.drain(5)
-    check("--keep-chat, 1k, 2k and GIF runs create no marker and delete nothing",
-          files() == [] and not DELETES and len(gif_saved) == 1 and len(MADE) == 1, str((files(), DELETES)))
-    await pool.close()
-
-    # ---- without a janitor (a bare client): the old inline delete, now with the list around it
-    reset()
-    c = FakeGC()
-    saved, failed, notes = await rq(c, ["a", "b"])
-    check("inline path: the job's own client deletes its chats and the markers are gone",
-          [i for i, _ in DELETES] == [c.idx, c.idx] and len(DONE) == 2 and files() == [] and not notes
-          and all(GETS) and len(MADE) == 1, str((DELETES, files(), notes)))
-    reset(delete="fail")
-    c = FakeGC()
-    saved, failed, notes = await rq(c, ["a"])
-    check("inline path: a failed delete is a note, and the chat stays on the list for a later run",
-          notes == [f"job 1/1: could not remove the working chat {c.last_cid} (ConnectionResetError)"]
-          and listed() == [c.last_cid] and tries(c.last_cid) == 1 and len(saved) == 1, str(notes))
 
     # ---- nothing outside the list is ever deleted (over every scenario above)
     every = {cid for _, cid in ALL_DELETES} | {cid for _, cid in DELETES}
@@ -490,50 +489,42 @@ def stored():
 
 
 async def review_checks():
-    """One check per defect the review of the speed pass found in the janitor, the delete list and Pool."""
+    """One check per defect the review of the speed pass found in the janitor, the delete list and Pool,
+    carried over to the legacy-only janitor (no sign-in of its own, idle connections only)."""
     old = gemweb.TRASH_SWEEP_AGE + 100
 
-    # ---- sign-in storms: a failed sign-in is remembered, and only a delete that was sent counts as a try
-    reset(dead={1})
+    # ---- a signed-out pool: the janitor sends nothing and counts nothing
+    reset()
     for i in range(10):
         seed(f"s{i}", age=old)
     pool = await gemweb.Pool(1).start()
-    left = await pool.janitor.drain(10)
-    pool.janitor.sweep()
-    await pool.janitor.drain(10)
-    check("signed out: 10 waiting chats cost one janitor sign-in, no delete request, and count no failed try",
-          len(MADE) == 2 and MADE[1].init_tries == 1 and MADE[1].closed == 1 and not DELETES and len(left) == 10
-          and len(listed()) == 10 and all(tries(f"s{i}") == 0 for i in range(10)), str((len(MADE), DELETES, len(left))))
-    await pool.close()
-
-    reset(init_fail={1})
-    for i in range(6):
-        seed(f"n{i}", age=old)
-    pool = await gemweb.Pool(1).start()
-    await pool.janitor.drain(10)
-    for _ in range(8):  # the MCP server sweeps once a minute: eight more rounds with the network down
-        pool.janitor.sweep()
-        await pool.janitor.drain(10)
-    check("network down: 9 sweeps cost one sign-in try, send no delete and count no failed try",
-          len(MADE) == 2 and MADE[1].init_tries == 1 and not DELETES and len(listed()) == 6
-          and all(tries(f"n{i}") == 0 for i in range(6)), str((len(MADE), [c.init_tries for c in MADE])))
-    PLAN["init_fail"] = set()
-    pool.janitor.rest_until = 0  # the minute of rest is over and the network is back
+    gemweb.mark_dead(pool.clients[0])  # Google signed the pool's session out during the run
     pool.janitor.sweep()
     left = await pool.janitor.drain(10)
-    check("once the connection is back those chats are deleted: an outage never writes a chat off",
-          left == [] and sorted(DONE) == [f"n{i}" for i in range(6)] and files() == [], str((left, DONE, files())))
+    check("signed out: 10 waiting chats cost no sign-in and no delete request, and count no failed try",
+          len(MADE) == 1 and not DELETES and len(listed()) == 10 and all(tries(f"s{i}") == 0 for i in range(10)),
+          str((len(MADE), DELETES, len(left))))
+    pool.patient = False
     await pool.close()
 
     reset(delete="fail")
     for i in range(10):
         seed(f"r{i}", age=old)
     pool = await gemweb.Pool(1).start()
+    pool.janitor.sweep()
     left = await pool.janitor.drain(10)
     counted = sorted(tries(c) for c in listed())
     check("refused deletes: after two in a row the janitor rests, and only those two count a try",
-          len(DELETES) == 2 and counted == [0] * 8 + [1, 1] and len(MADE) == 2 and len(left) == 10
+          len(DELETES) == 2 and counted == [0] * 8 + [1, 1] and len(MADE) == 1 and len(left) == 10
           and STATE["peak"] == 1, str((len(DELETES), counted, len(MADE))))
+    PLAN["delete"] = "ok"
+    pool.janitor.rest_until = 0  # the rest is over and Google answers again
+    pool.janitor.sweep()
+    await pool.janitor.drain(10)
+    check("once deletes go through again the other chats are removed (the two refused ones wait their back-off)",
+          len(DONE) == 8 and len(listed()) == 2 and sorted(tries(c) for c in listed()) == [1, 1],
+          str((DONE, listed())))
+    pool.patient = False
     await pool.close()
 
     # ---- a refused chat is tried again later and later, never given up on
@@ -545,10 +536,9 @@ async def review_checks():
     seed("day", age=old, tries=gemweb.TRASH_MAX_TRIES + 20, last=now - 90000)  # far past 8 tries: once a day
     seed("clock", age=old, tries=3, last=now + 5000)     # last try dated in the future: the clock was set back
     pool = await gemweb.Pool(1).start()
-    await pool.janitor.drain(10)
+    await pool.close()
     check("a refused chat waits twice as long after each try, a day at most, and is never given up on",
           sorted(DONE) == ["clock", "day", "due1"] and listed() == ["wait1", "wait5"], str((sorted(DONE), listed())))
-    await pool.close()
 
     # ---- a marker belongs to the sign-in that made the chat
     reset()
@@ -556,6 +546,7 @@ async def review_checks():
     seed("theirs", age=old, who=gemweb.session_who("B"))
     seed("unknown", age=old, who=None)
     pool = await gemweb.Pool(1).start()
+    pool.janitor.sweep()
     await pool.janitor.drain(10)
     check("a chat made under another sign-in, or an unknown one, is never deleted with these cookies and stays listed",
           DONE == ["ours"] and [c for _, c in DELETES] == ["ours"] and listed() == ["theirs", "unknown"],
@@ -565,21 +556,9 @@ async def review_checks():
         await gemweb.doctor([])
     lines = [x for x in out.getvalue().splitlines() if "working chats" in x]
     check("doctor counts the chats of another sign-in on a line of their own",
-          lines == [f"  [..] working chats waiting to be deleted: 0 (0 stuck after {gemweb.TRASH_MAX_TRIES} failed tries)",
+          lines == [f"  [..] old working chats waiting to be deleted: 0 (0 stuck after {gemweb.TRASH_MAX_TRIES} "
+                    "failed tries; new runs use temporary chats and add none)",
                     "  [..] working chats that belong to another sign-in, left alone: 2"], str(lines))
-    await pool.close()
-    reset(delete="hold", hold=asyncio.Event())
-    pool = await gemweb.Pool(1).start()
-    await rq(pool, ["a"])
-    entry = json.loads(gemweb.trash_path(CIDS[0]).read_text(encoding="utf-8"))
-    bare = FakeGC()
-    PLAN["delete"] = "fail"
-    await rq(bare, ["b"])
-    entry2 = json.loads(gemweb.trash_path(bare.last_cid).read_text(encoding="utf-8"))
-    check("a run writes its own sign-in into the marker, with a pool and with a bare client",
-          entry["who"] == WHO and entry2["who"] == WHO and gemweb.session_who(None) is None
-          and gemweb.session_who("B") not in (None, WHO), str((entry, entry2)))
-    PLAN["hold"].set()
     await pool.close()
 
     # ---- two gemweb processes and one marker
@@ -607,6 +586,7 @@ async def review_checks():
     other = gemweb.FileLock(gemweb.trash_path("busy").with_suffix(".lock"))
     other.try_acquire()  # another gemweb process is deleting this very chat
     pool = await gemweb.Pool(1).start()
+    pool.janitor.sweep()
     left = await pool.janitor.drain(10)
     check("a chat another gemweb process is deleting is left to it: no second delete, no failed try, not reported",
           not DELETES and left == [] and tries("busy") == 0 and listed() == ["busy"], str((DELETES, left)))
@@ -620,22 +600,13 @@ async def review_checks():
     seed("x1", age=old)
     seed("x2", age=old)
     pool = await gemweb.Pool(1).start()
+    pool.janitor.sweep()
     await asyncio.sleep(0.15)
     gemweb.trash_done("x2")  # deleted and crossed off elsewhere while x1's delete was still running here
     PLAN["hold"].set()
     left = await pool.janitor.drain(10)
     check("a chat crossed off since the sweep read the list is not deleted a second time",
           [c for _, c in DELETES] == ["x1"] and left == [] and files() == [], str((DELETES, left)))
-    await pool.close()
-
-    # ---- the janitor signs in next to the first generation
-    reset(gen_delay={"a": 0.3})
-    pool = await gemweb.Pool(1).start()
-    saved, failed, notes = await rq(pool, ["a"])
-    await pool.janitor.drain(10)
-    check("the janitor signs in while the first job generates, not after it (a one-job run ends a login sooner)",
-          len(saved) == 1 and ("init", 1) in EVENTS and EVENTS.index(("init", 1)) < EVENTS.index(("generated", 0))
-          and DONE == CIDS, str(EVENTS))
     await pool.close()
 
     # ---- one bounded wait for hanging deletes, and none after a cancel
@@ -645,16 +616,20 @@ async def review_checks():
         if msg.startswith("finished:"):
             marks["finished"] = time.monotonic()
     reset(delete="hold", hold=asyncio.Event())
+    for c in ("y1", "y2", "y3"):
+        seed(c, age=old)
     with patched(GWI, "GeneratedImage", Img), patched(gemweb, "TRASH_WAIT", 0.5), patched(gemweb, "log", stamp):
         saved, failed, notes = await gemweb.generate_jobs(["a", "b", "c"], OUT, parallel=1, echo=False)
     took = time.monotonic() - marks["finished"]
-    check("a run whose deletes hang waits for them once (TRASH_WAIT, not twice), says how many are left, starts no "
+    check("a run whose legacy deletes hang waits for them once (TRASH_WAIT), says how many are left, starts no "
           "further delete after the wait, and closes every connection",
-          0.4 < took < 0.95 and notes == ["3 working chat(s) could not be removed yet; gemweb retries on its next run"]
-          and len(DELETES) == 1 and len(listed()) == 3 and all(c.closed == 1 for c in MADE) and not pending(),
+          0.4 < took < 0.95 and notes == ["3 old working chat(s) could not be removed yet; gemweb retries on its next run"]
+          and len(DELETES) == 1 and len(listed()) == 3 and all(c.closed == 1 for c in MADE) and not pending()
+          and len(saved) == 3,
           str((round(took, 2), notes, len(DELETES), [c.closed for c in MADE])))
 
     reset(delete="hold", hold=asyncio.Event())
+    seed("z1", age=old)
     marks.clear()
     with patched(GWI, "GeneratedImage", Img), patched(gemweb, "log", stamp):  # TRASH_WAIT is the real 60 s here
         run = asyncio.ensure_future(gemweb.generate_jobs(["a"], OUT, parallel=1, echo=False))
@@ -669,10 +644,11 @@ async def review_checks():
             t.cancel()
         await asyncio.gather(*rest, return_exceptions=True)
     check("Ctrl+C while the close waits for a hanging delete ends at once; every connection is closed, the chat stays listed",
-          run.cancelled() and time.monotonic() - t0 < 1.0 and len(MADE) == 2 and all(c.closed == 1 for c in MADE)
-          and listed() == CIDS and not pending(), str((round(time.monotonic() - t0, 2), [c.closed for c in MADE])))
+          run.cancelled() and time.monotonic() - t0 < 1.0 and len(MADE) == 1 and all(c.closed == 1 for c in MADE)
+          and listed() == ["z1"] and not pending(), str((round(time.monotonic() - t0, 2), [c.closed for c in MADE])))
 
-    reset(gen_hold=asyncio.Event(), delete="hold", hold=asyncio.Event())
+    reset(gen_hold=asyncio.Event())
+    seed("w1", age=old)
     with patched(GWI, "GeneratedImage", Img):
         run = asyncio.ensure_future(gemweb.generate_jobs(["a", "b"], OUT, parallel=2, echo=False))
         while ("sent", 0) not in EVENTS:
@@ -681,14 +657,16 @@ async def review_checks():
         t0 = time.monotonic()
         run.cancel()  # Ctrl+C in the middle of a generation
         await asyncio.gather(run, return_exceptions=True)
-    check("Ctrl+C in the middle of a run closes the pool at once (no wait for logins or deletes) before it returns",
-          run.cancelled() and time.monotonic() - t0 < 1.0 and MADE and all(c.closed == 1 for c in MADE) and not pending(),
+    check("Ctrl+C in the middle of a run closes the pool at once (no wait for logins, no legacy delete) before it returns",
+          run.cancelled() and time.monotonic() - t0 < 1.0 and MADE and all(c.closed == 1 for c in MADE) and not pending()
+          and not DELETES and listed() == ["w1"],
           str((round(time.monotonic() - t0, 2), [c.closed for c in MADE], len(pending()))))
 
     # ---- Pool.close and Pool.start under a cancel
     reset(init_hold=asyncio.Event(), delete="hold", hold=asyncio.Event())
+    seed("v1", age=old)
     pool = await gemweb.Pool(3).start(eager=True)  # two of the three logins never answer
-    await rq(pool, ["a"])                           # and the working chat's delete never gets through
+    await rq(pool, ["a"])
     await asyncio.sleep(0.9)
     closing = asyncio.ensure_future(pool.close())   # START_GRACE is the real 30 s: it waits for the logins
     await asyncio.sleep(0.3)
@@ -696,9 +674,9 @@ async def review_checks():
     closing.cancel()
     await asyncio.gather(closing, return_exceptions=True)
     check("Pool.close saves the cookies before it waits for unfinished logins", early, str(sorted(stored()["cookies"])))
-    check("a cancelled Pool.close still closes every connection (the pool's, the half-open logins', the janitor's) "
+    check("a cancelled Pool.close still closes every connection (the pool's and the half-open logins') "
           "and leaves no task behind",
-          closing.cancelled() and len(MADE) == 4 and [c.closed for c in MADE] == [1, 1, 1, 1]
+          closing.cancelled() and len(MADE) == 3 and [c.closed for c in MADE] == [1, 1, 1]
           and pool.janitor.client is None and not pending(), str(([c.closed for c in MADE], len(pending()))))
 
     reset(init_hold=asyncio.Event())
@@ -718,26 +696,15 @@ async def review_checks():
           starting.cancelled() and MADE and all(c.closed == 1 for c in MADE) and not pending(),
           str([c.closed for c in MADE]))
 
-    # ---- a pool that lives on (the MCP server): the reply says what is still being removed
-    reset(delete="hold", hold=asyncio.Event())
+    # ---- a pool that lives on (the MCP server): calls never wait for legacy deletes, never mention them
+    reset()
+    seed("m1", age=old)
     pool = await gemweb.Pool(1).start()
     with patched(GWI, "GeneratedImage", Img):
-        t0 = time.monotonic()
         saved, failed, notes = await gemweb.generate_jobs(["a", "b"], OUT, parallel=1, echo=False, pool=pool)
-        took = time.monotonic() - t0
-        check("a call on a pool that lives on does not wait for its deletes, and its notes say they are pending",
-              len(saved) == 2 and took < 2 and notes == ["2 working chat(s) are still being removed; gemweb "
-                                                          "retries in the background"], str((round(took, 2), notes)))
-        PLAN["hold"].set()
-        await pool.janitor.drain(10)
-        saved, failed, notes = await gemweb.generate_jobs(["c"], OUT, parallel=1, echo=False, pool=pool, size="1k")
-        check("a call that made no working chat says nothing about deletes", len(saved) == 1 and notes == [], str(notes))
-        PLAN["delete"] = "fail"
-        saved, failed, notes = await gemweb.generate_jobs(["d"], OUT, parallel=1, echo=False, pool=pool)
-        await pool.janitor.drain(10)
-        check("a delete that fails on a pool that lives on is reported in the call's notes (not only on stderr)",
-              len(saved) == 1 and notes == ["1 working chat(s) are still being removed; gemweb retries in the "
-                                            "background"] and listed() == [CIDS[-1]], str(notes))
+    check("a call on a pool that lives on sends no delete and adds no note (the reaper drains the list when idle)",
+          len(saved) == 2 and notes == [] and not DELETES and listed() == ["m1"], str((notes, DELETES)))
+    pool.patient = False
     await pool.close()
 
     # ---- cookies at Pool.close

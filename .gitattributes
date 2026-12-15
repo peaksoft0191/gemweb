@@ -1,0 +1,14 @@
+* text=auto
+*.cmd text eol=crlf
+*.bat text eol=crlf
+gemweb.py text eol=crlf
+tabmode.py text eol=crlf
+smartplan.py text eol=crlf
+headless_mode.py text eol=crlf
+headless/worker.js text eol=crlf
+chrome/host/tab_bridge_host.py text eol=crlf
+chrome/extension/bridge.js text eol=crlf
+chrome/extension/content.js text eol=crlf
+chrome/extension/selectors.js text eol=crlf
+*.png binary
+*.pdf binary

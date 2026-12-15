@@ -25,6 +25,7 @@ import io
 import itertools
 import json
 import os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
 import random
 import re
 import shutil
@@ -321,7 +322,8 @@ def inv_res_table_shape(inv):
     for name, text in prose.items():
         for w, h in re.findall(r"(?<![\dx])(\d{3,4})x(\d{3,4})(?![\dx])", text):
             literals += 1
-            t.ck(f"{w}x{h}" in OPTS, f"{name} mentions {w}x{h}, not in the table")
+            # 1920x1080: the documented per-item size example (about 1080p, the website's floor, USER_DECISIONS 13)
+            t.ck(f"{w}x{h}" in OPTS or f"{w}x{h}" == "1920x1080", f"{name} mentions {w}x{h}, not in the table")
     table = G.resolution_table()
     lines = table.split("\n")
     t.ck(len(lines) == 2 + len(G.RESOLUTIONS) + 1, f"table has {len(lines)} lines")
@@ -863,7 +865,7 @@ def inv_tools_schema(inv):
     for group in re.findall(r'params\.get\("name"\)\s+in\s+\(([^)]*)\)', src_serve):  # the tools run off-thread
         dispatched |= set(re.findall(r'"([a-z_]+)"', group))
     t.ck(len(names) == len(set(names))
-         and set(names) == dispatched == {"generate_image", "list_resolutions", "check_job", "cancel_job"},
+         and set(names) == dispatched == {"generate_image", "list_resolutions", "check_job", "cancel_job", "check_usage"},
          f"tool names {names} vs dispatched {sorted(dispatched)}")
     schema = G.TOOLS[0]["inputSchema"]
     props = schema["properties"]
@@ -875,7 +877,9 @@ def inv_tools_schema(inv):
          "resolution enum")
     t.ck(set(props["format"]["enum"]) == {"image", "gif"}, "format enum")
     t.ck(props["prompts"]["maxItems"] == G.MCP_MAX_JOBS and props["input_images"]["maxItems"] == G.MAX_REFS, "maxItems")
-    t.ck(set(schema["required"]) <= set(props), "required not a subset")
+    t.ck(set(schema.get("required", [])) <= set(props), "required not a subset")
+    # MCP_AND_CLI.md: items OR prompts, so no top-level required / anyOf / oneOf (clients reject those)
+    t.ck(not {"required", "anyOf", "oneOf", "allOf"} & set(schema), "generate_image has a top-level combinator")
     for tool in G.TOOLS:
         t.ck(tool["inputSchema"].get("type") == "object" and isinstance(tool.get("description"), str), tool["name"])
 

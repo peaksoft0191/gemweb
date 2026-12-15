@@ -25,6 +25,8 @@ import hashlib
 import io
 import json
 import os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
+os.environ.setdefault("GEMWEB_FAST_DROP_SECS", "0")  # instant stand-in replies are not dropped prompts here
 import random
 import re
 import shutil
@@ -160,6 +162,15 @@ def _plan(key, gen, cases, maxsize, shrink):
     return n, first, best
 
 
+def fresh_case():
+    """Every case starts outside a backoff: a block or usage limit one case trips (the machine-wide
+    backoff file) must not hold the retries of the next case."""
+    with contextlib.suppress(Exception):
+        gemweb.BACKOFF_FILE.unlink()
+    with contextlib.suppress(Exception):
+        gemweb.TRANSPORT["fives"] = 0
+
+
 def prop(bug, title, gen, check, cases=200, maxsize=6, shrink=None, fast=True):
     """gen(rng, size) -> case (plain data). check(case) -> None, or a text saying what went wrong."""
     plan = _plan(f"{bug}:{title}", gen, cases, maxsize, shrink)
@@ -167,6 +178,7 @@ def prop(bug, title, gen, check, cases=200, maxsize=6, shrink=None, fast=True):
         async def drive():
             case = next(plan)
             while True:
+                fresh_case()
                 try:
                     why = await asyncio.wait_for(check(case), CASE_TIMEOUT)
                 except asyncio.TimeoutError:
@@ -185,6 +197,7 @@ def prop(bug, title, gen, check, cases=200, maxsize=6, shrink=None, fast=True):
     else:
         case = next(plan)
         while True:
+            fresh_case()
             try:
                 why = check(case)
             except Exception as e:
@@ -207,6 +220,7 @@ def prop(bug, title, gen, check, cases=200, maxsize=6, shrink=None, fast=True):
 
 
 def single(bug, title, fn, count=1, unit="check"):
+    fresh_case()
     try:
         why = fn()
     except Exception as e:
@@ -319,7 +333,14 @@ class World:
         s.ran_closed = s.active = s.peak = s.n = 0
 
     def key(s, text):
-        return text[len(s.PREFIX):] if text.startswith(s.PREFIX) else text
+        if text.startswith(s.PREFIX):
+            return text[len(s.PREFIX):]
+        if text.startswith(gemweb.BATCH_PREFIX.format(n=1)):  # the word-for-word template, one line
+            for k in s.scripts:
+                for a in (None, *gemweb.RESOLUTIONS):
+                    if gemweb.build_batch_message([{"prompt": k, "aspect": a}]) == text:
+                        return k
+        return text
 
     def rpc(s, client, reqs):
         rid = getattr(reqs[0].rpcid, "value", reqs[0].rpcid)
@@ -1007,13 +1028,16 @@ EVIL_HOSTS = ["evil.example.com", "google.com.evil.io", "evilgoogle.com", "lh3.g
 
 
 def chain_route(h, end="image", final=ORIG, evil_at=None, evil_host=None, code_at=None, code=503,
-                hosts=GOOD_HOSTS, first_500=False):
-    """Hop i answers a text link to hop i+1 until hop h, which answers `end`."""
+                hosts=GOOD_HOSTS, first_500=False, own=None):
+    """Hop i answers a text link to hop i+1 until hop h, which answers `end`. `own` is what the
+    image's own link + =d-I answers (the one-request original): None = 404."""
     state = {"first": first_500}
 
     def route(url):
         path = url.split("?")[0]
-        if "/gg/ORIG" in path and path.endswith("=d-I"):
+        if "/gg/ORIG" not in path and path.endswith(gemweb.ORIGINAL_SUFFIX):
+            return own if own is not None else Resp(404, b"")
+        if "/gg/ORIG" in path and re.search(r"=(s0-)?d-I$", path):
             i = 0
         elif "/hop" in path:
             i = int(path.rsplit("/hop", 1)[1])
@@ -1031,12 +1055,15 @@ def chain_route(h, end="image", final=ORIG, evil_at=None, evil_host=None, code_a
     return route
 
 
-def payload_problem(pl, img):
+def payload_problem(pl, img, temporary=False):
+    """The c8o8Fe payload; its trailing flags are [1, temporary, 1] (0 in the middle for a temporary
+    chat gives error 1003, measured 2026-12-09)."""
     try:
         key = pl[0][9]
         ok = (pl[0][0][3][5] == img.raw[0][3][5] and pl[0][1] == [img.raw[1][0], 0] and pl[0][3] == img.raw[3]
               and pl[0][8] == img.raw[8] and pl[1] == [img.rid, img.rcid, img.cid, None, key]
-              and isinstance(key, str) and re.fullmatch(r"[a-z0-9]{16}", key) and pl[2:] == [1, 0, 1])
+              and isinstance(key, str) and re.fullmatch(r"[a-z0-9]{16}", key)
+              and pl[2:] == [1, 1 if temporary else 0, 1])
     except (IndexError, TypeError):
         ok = False
     return None if ok else f"RPC payload malformed: {short(pl, 300)}"
@@ -1099,7 +1126,8 @@ def b05():
                 "listed": rng.choice(["match", "match", "match", "off", "zero", "none"]),
                 "token": rng.random() < 0.9, "first_500": rng.random() < 0.15,
                 "ids": [f"r_{rng.randint(0, 999)}", f"rc_{rng.randint(0, 999)}", f"c_{rng.randint(0, 999)}"],
-                "info": [rng.randint(0, 99)], "evil": rng.choice(EVIL_HOSTS), "temporary": rng.random() < 0.5}
+                "info": [rng.randint(0, 99)], "evil": rng.choice(EVIL_HOSTS), "temporary": rng.random() < 0.5,
+                "own": rng.choice(["image", "image", "404", "html", "short"])}
 
     async def check(case):
         h, end = case["h"], case["end"]
@@ -1108,9 +1136,12 @@ def b05():
         n = {"match": len(ORIG), "off": len(ORIG) + 1, "zero": 0, "none": None}[case["listed"]]
         img = RawImg(n=n, token="$TOK" if case["token"] else "", ids=tuple(case["ids"]), info=case["info"],
                      image_id=f"img/{case['ids'][0]}", im_id=f"im_{case['ids'][2]}")
+        own = {"image": Resp(200, ORIG), "404": Resp(404, b""), "html": Resp(200, HTML),
+               "short": Resp(200, ORIG[:400])}[case.get("own", "404")]
         w = World(route=chain_route(h, end=end if end in ("image", "html", "empty") else "image",
                                     evil_at=min(h - 1, 4) if end == "evil" else None, evil_host=case["evil"],
-                                    code_at=min(h, 4) if end == "code" else None, first_500=case["first_500"]))
+                                    code_at=min(h, 4) if end == "code" else None, first_500=case["first_500"],
+                                    own=own))
         w.images = lambda key, k, b: [img]
         if case["rpc"] != "link":
             w.orig_rpc = lambda pl: rpc_reply("c8o8Fe", None if case["rpc"] == "null" else [])
@@ -1127,11 +1158,16 @@ def b05():
                 return "the original RPC was sent for a resized copy"
             return None if data == DCOPY and not notes else f"1k/2k: wrong file or notes {notes}"
         for pl in w.payloads:
-            bad = payload_problem(pl, img)
+            bad = payload_problem(pl, img, case["temporary"])
             if bad:
                 return bad
-        want_orig = (case["token"] and case["rpc"] == "link" and end == "image" and h <= 4
-                     and case["listed"] in ("match", "none"))
+        listed_ok = case["listed"] in ("match", "none")
+        own_ok = case.get("own") == "image" and listed_ok
+        if own_ok and w.payloads:
+            return "the =d-I original worked, yet the RPC was sent too"
+        # the RPC chain is the fallback and is tried once (no retry: a 500 on its first hop ends it)
+        want_orig = own_ok or (case["token"] and case["rpc"] == "link" and end == "image" and h <= 4 and listed_ok
+                               and not case["first_500"])
         noted = [x for x in notes if "full-quality original unavailable" in x]
         if want_orig:
             return None if (data == ORIG and not notes) else f"expected the byte-exact original and no note, got notes {notes}"
@@ -1139,25 +1175,33 @@ def b05():
             return f"expected the =d copy plus one note; original saved={data == ORIG}, notes={notes}"
         return None
 
-    prop("B05", "native saves the byte-exact original iff the RPC gives a link, the chain ends in an "
-         "image and the size matches Google's listing; else the =d copy plus a note; 1k/2k never send "
-         "the RPC; payload carries token, ids and one 16-char key", gen, check, cases=300)
+    prop("B05", "native saves the byte-exact original iff =d-I on the image's own link gives it, or else the "
+         "RPC gives a link and the chain ends in an image, and the size matches Google's listing; else the =d "
+         "copy plus a note; 1k/2k never send the RPC; payload carries token, ids, one 16-char key and the "
+         "temporary flag", gen, check, cases=300)
 
     def gen_noraw(rng, size):
         return {"aspect": rng.choice([None] + list(gemweb.RESOLUTIONS)), "temporary": rng.random() < 0.5}
 
     async def check_noraw(case):
-        w = World(route=lambda u: Resp(200, DCOPY))
+        own_ok = case["temporary"]  # half the cases: =d-I answers, half: it is refused
+        w = World(route=lambda u: (Resp(200, ORIG) if own_ok else Resp(404, b"")) if u.endswith("=d-I")
+                  else Resp(200, DCOPY))
         saved, failed, notes = await rq(Client(w), ["noraw"], d, temporary=case["temporary"],
                                         image_tool={"aspect": None, "format": "image"})
         if len(saved) != 1:
             return f"not saved: {failed}"
-        if not any("original" in x for x in notes):
-            return f"native image without a token entry saved as the =d copy with no note (notes={notes})"
+        data = Path(saved[0]).read_bytes()
+        if w.payloads:
+            return "the RPC was sent for an image without a token entry"
+        if own_ok:
+            return None if data == ORIG and not notes else f"=d-I worked: expected the original, notes={notes}"
+        if data != DCOPY or not any("original" in x for x in notes):
+            return f"native image without a token entry and no =d-I saved as the =d copy with no note (notes={notes})"
         return None
 
-    prop("B05", "STRICT native: an image without the raw token entry (library patch missing) is "
-         "saved as the =d copy WITH a note", gen_noraw, check_noraw, cases=20)
+    prop("B05", "STRICT native: an image without the raw token entry still gets the original through =d-I; "
+         "when that is refused too it is saved as the =d copy WITH a note", gen_noraw, check_noraw, cases=20)
 
 
 # ---------------------------------------------------------------- B06, B41: saved chat then deleted
@@ -1190,28 +1234,22 @@ def b06():
         with patched(gemweb, "time", Clock(150)):
             saved, failed, notes = await rq(c, ["m"], d, temporary=temporary, size=size,
                                             image_tool={"aspect": None, "format": "gif" if gif else "image"})
-        cleanup = temporary and size == "native" and not gif
         for call in w.sent:
-            if call["temporary"] != (temporary and not cleanup):
-                return f"generate_content got temporary={call['temporary']}"
+            if call["temporary"] != temporary:
+                return f"generate_content got temporary={call['temporary']}, asked {temporary}"
         returned = [cid for _, cid in w.cids]
-        want = returned if cleanup else []
-        if w.deleted != want:
-            return f"deleted {w.deleted}, expected {want} (chats created: {returned})"
+        if w.deleted:
+            return f"deleted {w.deleted}; new runs never delete (chats created: {returned})"
         if not gif:
             ok, ncalls = expected(case["script"])
             if len(saved) != (1 if ok else 0) or len(failed) != (0 if ok else 1) or w.calls["m"] != ncalls:
                 return f"outcome changed: saved={len(saved)} failed={len(failed)} calls={w.calls['m']}"
-        if cleanup and case["delete_raises"]:
-            for cid in returned:
-                if not any("could not remove the working chat " + cid in x for x in notes):
-                    return f"no note about the chat {cid} that could not be removed: {notes}"
-        elif any("could not remove" in x for x in notes):
-            return f"unexpected removal note: {notes}"
+        if any("could not remove" in x for x in notes) or any(gemweb.trash_path(c).exists() for c in returned):
+            return f"a removal note or a delete-list marker for a new run: {notes}"
         return None
 
-    prop("B06", "temporary native stills use a saved chat and delete exactly the chats they created, on "
-         "every outcome; keep-chat, 1k/2k and GIF runs never delete; a failed delete is only a note",
+    prop("B06", "every run sends exactly the temporary flag it was asked for (native stills too: the "
+         "original comes through =d-I), on every outcome; nothing is ever deleted or put on the delete list",
          gen, check, cases=300)
 
     def gen_q(rng, size):
@@ -1224,17 +1262,16 @@ def b06():
         w = World(scripts)
         pool = make_pool(case["pool"], w)
         await rq(pool, list(scripts), d, case["parallel"], temporary=case["temporary"])
-        want = sorted(cid for _, cid in w.cids) if case["temporary"] else []
-        if sorted(w.deleted) != want:
-            return f"deleted {sorted(w.deleted)}, chats that came back {want}"
+        if w.deleted:
+            return f"deleted {sorted(w.deleted)}; new runs use temporary chats and delete nothing"
         raised = sum(1 for e in w.events if e[0] == "raise")
         total = sum(w.calls.values())
         if len(w.cids) != total - raised:
             return "bookkeeping mismatch in the fake"
         return None
 
-    prop("B41", "queue: deletions == generations that returned a chat id (refusals and failed downloads "
-         "included, raised generations excluded)", gen_q, check_q, cases=120)
+    prop("B41", "queue: no deletion for any generation (temporary chats), refusals, failed downloads and "
+         "raised generations included", gen_q, check_q, cases=120)
 
 
 # ---------------------------------------------------------------- B08: hiccup replies
@@ -1568,6 +1605,8 @@ def b25():
         seen = []
 
         def route(u):
+            if size == "native" and u == base + gemweb.ORIGINAL_SUFFIX:
+                return Resp(404, b"")  # the =d-I original is refused here: the =d chain is under test
             if not u.startswith(base) or u[len(base):] not in bodies:
                 seen.append(u)
                 return Resp(404, b"")
@@ -1578,6 +1617,10 @@ def b25():
         if seen:
             return f"asked for something other than link + suffix: {seen[:2]}"
         got = [u[len(base):] for u in w.urls]
+        if size == "native":
+            if got[:1] != [gemweb.ORIGINAL_SUFFIX] or gemweb.ORIGINAL_SUFFIX in got[1:]:
+                return f"native must ask the bare link + =d-I once, first: {got[:3]}"
+            got = got[1:]
         if got[0] != gemweb.SIZES[size]:
             return f"first request used {got[0]!r}, expected {gemweb.SIZES[size]!r}"
         if works:
@@ -1596,7 +1639,8 @@ def b25():
         return None
 
     prop("B25", "download asks for the bare link plus the size suffix (never a doubled suffix); 1k/2k "
-         "try nothing else; native tries =d, =s0, =s2048-rj in that order and notes the 2048px copy once",
+         "try nothing else; native asks =d-I once, then tries =d, =s0, =s2048-rj in that order and notes "
+         "the 2048px copy once",
          gen, check, cases=300)
 
 
@@ -2149,7 +2193,7 @@ def b15():
         for mid, kind in results.items():
             m = by_id[mid]
             ok = {"ping": lambda: m.get("result") == {},
-                  "list": lambda: [t["name"] for t in m["result"]["tools"]] == ["generate_image", "list_resolutions", "check_job", "cancel_job"],
+                  "list": lambda: [t["name"] for t in m["result"]["tools"]] == ["generate_image", "list_resolutions", "check_job", "cancel_job", "check_usage"],
                   "res": lambda: m["result"]["content"][0]["text"] == gemweb.resolution_table(),
                   "unknown": lambda: m["error"]["code"] == -32601,
                   "badtool": lambda: m["result"]["isError"] is True}[kind]()
@@ -2637,8 +2681,9 @@ def b20():
             for a in range(1, w.calls[pr] + 1):
                 if s[min(a, len(s)) - 1] == "dlfail":
                     gets = sum(1 for u in w.urls if f"/{pr}a{a}BAD" in u)
-                    if gets != gemweb.DL_ATTEMPTS * nsuf:
-                        return f"dead link: {gets} GETs, expected {gemweb.DL_ATTEMPTS * nsuf}"
+                    want = gemweb.DL_ATTEMPTS * nsuf + (1 if nsuf == 3 else 0)  # native: one =d-I try first
+                    if gets != want:
+                        return f"dead link: {gets} GETs, expected {want}"
         retries = sum(v - 1 for v in w.calls.values())
         dls = sum(1 for pr, s in scripts.items() for a in range(1, w.calls[pr] + 1) if s[min(a, len(s)) - 1] == "dlfail")
         if len(SLEEPS) != retries + dls * (gemweb.DL_ATTEMPTS - 1):  # no backoff after a download's last try
@@ -3121,7 +3166,8 @@ def b29():
 def undefined_globals(src):
     top = compile(src, "gemweb.py", "exec")
     defined = {i.argval for i in dis.get_instructions(top) if i.opname in ("STORE_NAME", "STORE_GLOBAL")}
-    defined |= set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__qualname__", "__module__"}
+    defined |= set(dir(builtins)) | {"__name__", "__file__", "__doc__", "__qualname__", "__module__",
+                                     "__annotations__"}  # a class body with annotations (dataclasses) loads it
     bad, count = set(), 0
 
     def codes(co):
@@ -3202,11 +3248,14 @@ def b31():
         if len(w.sent) != 1:
             return f"{len(w.sent)} generation calls"
         call = w.sent[0]
-        want = gemweb.DIRECT_WRAPPER.replace("{prompt}", pr) if case["direct"] else pr
+        # word for word = the no-think template with one numbered line (USER_DECISIONS 14, 15): the prompt
+        # once, inside quotes (line breaks as spaces), plus the aspect text when one is set
+        want = gemweb.build_batch_message([{"prompt": pr, "aspect": case["aspect"]}]) if case["direct"] else pr
         if call["text"] != want:
             return f"Gemini received {call['text']!r}, expected {want!r}"
-        if gemweb.DIRECT_WRAPPER.count("{prompt}") != 1:
-            return "the direct wrapper no longer holds the prompt exactly once"
+        if case["direct"] and (not call["text"].startswith(gemweb.BATCH_PREFIX.format(n=1))
+                               or call["text"].count(chr(10)) != 1):
+            return "the template no longer holds the prompt on exactly one numbered line"
         tool = None if case["chat"] else {"aspect": case["aspect"], "format": "gif" if case["gif"] else "image"}
         if call["kw"].get("image_tool") != tool or ("image_tool" in call["kw"]) != (tool is not None):
             return f"image_tool was {call['kw'].get('image_tool')}, expected {tool}"
@@ -3214,8 +3263,8 @@ def b31():
             return f"unexpected extra arguments {sorted(call['kw'])}"
         return None
 
-    prop("B31", "the text given to generate_content is exactly the prompt, or the direct wrapper with "
-         "the prompt put in once; aspect and format travel only in image_tool", gen, check, cases=300)
+    prop("B31", "the text given to generate_content is exactly the prompt, or the no-think template with "
+         "the prompt put in once; aspect and format travel in image_tool", gen, check, cases=300)
 
 
 # ---------------------------------------------------------------- B32: read-back never unsaves a job

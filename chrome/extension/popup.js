@@ -11,6 +11,7 @@ function show(status) {
   if (!status) return;
   state.className = status.ok ? "ok" : "bad";
   state.textContent = status.ok ? "gemweb has the current sign-in"
+    : status.other ? "Another browser or profile feeds gemweb"
     : status.paused ? "Paused: a sign-in saved by hand is in use"
     : status.wait ? "Waiting for Chrome" : "Not handed over";
   detail.textContent = status.ok
@@ -24,7 +25,9 @@ document.getElementById("send").addEventListener("click", async () => {
   const button = document.getElementById("send");
   button.disabled = true;
   try {
-    show(await chrome.runtime.sendMessage({cmd: "push"}));
+    const status = await chrome.runtime.sendMessage({cmd: "push"});
+    show(status);
+    if (status && status.ok) loadAccounts(false);  // the sign-in may be another one now
   } finally {
     button.disabled = false;
   }
@@ -65,20 +68,47 @@ function fill(reply) {
     menu.prepend(option);
   }
   menu.disabled = false;
-  if (!current) say("gemweb's account is not in this Chrome profile. Pick one.", "bad");
+  if (!current) say("gemweb's account is not in this sign-in. Pick one.", "bad");
   else if (reply.pin && reply.pin !== current.address) say("The pinned address is not this account: gemweb will refuse to run until you pick one.", "bad");
   else say(`Looked up ${ago(reply.at)}.`);
 }
 
+let accountLoad = 0;
+let pauseTimer;
+function accountWait(reply, request) {
+  const placeholder = document.createElement("option");
+  menu.textContent = "";
+  menu.appendChild(placeholder);
+  function tick() {
+    if (request !== accountLoad) return;
+    const remaining = Math.ceil((reply.paused_until - Date.now()) / 1000);
+    placeholder.textContent = remaining > 0 ? "Account lookup paused" : "Refresh to load accounts";
+    if (remaining <= 0) {
+      say("The previous 3gen timer ended. Select Refresh to check accounts.");
+      return;
+    }
+    say(reply.error + " " + remaining + " s remaining.");
+    pauseTimer = setTimeout(tick, 1000);  // local clock only, never poll Gemini
+  }
+  tick();
+}
+
 async function loadAccounts(refresh) {
+  const request = ++accountLoad;
+  clearTimeout(pauseTimer);
   menu.disabled = look.disabled = true;
   say(refresh ? "Looking up the accounts (a few seconds)" : "Loading");
   try {
     const reply = await chrome.runtime.sendMessage({cmd: "accounts", refresh});
+    if (request !== accountLoad) return;
     if (reply && reply.ok && Array.isArray(reply.accounts)) fill(reply);
-    else say((reply && reply.error) || "No answer from the gemweb helper.", "bad");
+    else if (reply && Number.isSafeInteger(reply.paused_until) && !reply.other) accountWait(reply, request);
+    else {
+      if (reply && reply.other) show({ok: false, other: true, error: reply.error, at: Date.now()});
+      say((reply && reply.error) || "No answer from the gemweb helper.", "bad");
+    }
   } finally {
-    look.disabled = false;
+    if (request === accountLoad) look.disabled = false;
   }
 }
 
@@ -103,3 +133,12 @@ menu.addEventListener("change", async () => {
 
 look.addEventListener("click", () => loadAccounts(true));
 loadAccounts(false);
+
+// ---- tab mode: one line saying whether the tab bridge is connected and how many worker tabs it holds
+const bridgeLine = document.getElementById("bridge");
+if (bridgeLine) {
+  chrome.storage.local.get("bridge_status").then(got => {
+    const b = got && got.bridge_status;
+    bridgeLine.textContent = b && typeof b.text === "string" ? `${b.text} (${ago(b.at)})` : "Tab bridge: not started (reload the extension)";
+  });
+}

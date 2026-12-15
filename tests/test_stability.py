@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
 import shutil
 import subprocess
 import sys
@@ -119,9 +120,12 @@ check("auth error stops queue", c.calls == 1 and len(failed) == 6
 c = Client([UsageLimitExceededError("limit")] + ["ok"] * 3)
 saved, failed, notes = run(q(c, ["f"] * 3, parallel=1))
 check("usage limit stops queue", c.calls == 1 and any("usage limit" in n for n in notes))
+check("usage limit starts the machine-wide backoff (no retry of any run until it ends)",
+      gemweb.backoff_state() is not None and "usage limit" in gemweb.backoff_state()["reason"])
+gemweb.BACKOFF_FILE.unlink()  # the checks below are not about the backoff
 
-# 7 download: =d 404 then =s0 works -> saved; the image has no original entry, so one note names the copy
-route = lambda u: Resp(404, b"") if u.endswith("=d") else Resp(200, PNG)
+# 7 download: =d-I and =d 404, then =s0 works -> saved; the image has no original entry, so one note names the copy
+route = lambda u: Resp(404, b"") if u.endswith("=d") or u.endswith("=d-I") else Resp(200, PNG)
 c = Client(["ok"], route)
 saved, failed, notes = run(q(c, ["g"]))
 check("=d fails, =s0 fallback saves", len(saved) == 1 and saved[0].endswith(".png")
@@ -241,11 +245,12 @@ msgs = {m["id"]: m for m in map(json.loads, mp.stdout.splitlines())}
 names = [t["name"] for t in msgs[1]["result"]["tools"]]
 gen_schema = msgs[1]["result"]["tools"][0]["inputSchema"]["properties"]
 check("MCP tools: generate_image, list_resolutions, check_job, cancel_job",
-      names == ["generate_image", "list_resolutions", "check_job", "cancel_job"])
+      names == ["generate_image", "list_resolutions", "check_job", "cancel_job", "check_usage"])
 check("MCP resolution enum offered", "2336x1752" in gen_schema["resolution"]["enum"])
 check("MCP list_resolutions returns table", "1752x2336" in msgs[2]["result"]["content"][0]["text"])
 
-# 20 original-quality download (the site's button flow), with fallback
+# 20 original-quality download: the image's own link + =d-I first; here it answers a text page, so the
+# site's button flow (c8o8Fe + text hops) is the fallback under test
 ORIG = b"\xff\xd8\xff\xe0" + b"Q" * 5000
 class RawImg:
     def __init__(s, n=len(ORIG)):
@@ -257,20 +262,20 @@ class RpcResp:
     def __init__(s, t): s.text = t
 class OrigClient(Client):
     def __init__(s, rpc_ok=True, n=len(ORIG)):
-        super().__init__([], lambda u: Resp(200, b"https://lh3.google.com/rd-gg/abc") if u.split("?")[0].endswith("=d-I")
+        super().__init__([], lambda u: Resp(200, b"https://lh3.google.com/rd-gg/abc") if u.split("?")[0].endswith("d-I")
                          else Resp(200, ORIG) if "rd-gg" in u else Resp(200, JPG))
         s.rpc_ok, s.n, s.payloads = rpc_ok, n, []
     async def _batch_execute(s, reqs):
         s.payloads.append(json.loads(reqs[0].payload))
         body = json.dumps([["wrb.fr", "c8o8Fe", json.dumps(["https://lh3.googleusercontent.com/gg/ORIG"]) if s.rpc_ok else None]])
-        return RpcResp(")]}'\n\n" + str(len(body)) + "\n" + body + "\n")
+        return RpcResp(")]}'\n\n" + str(len(body) + 2) + "\n" + body + "\n")  # the length counts both newlines
     async def generate_content(s, prompt, **kw):
         s.calls += 1
         return Out([RawImg(s.n)])
 class TextResp:
     def __init__(s, code, body): s.status_code, s.content, s.text = code, body, body.decode("latin1")
 def route_orig(u):
-    if "=d-I" in u: return TextResp(200, b"https://lh3.google.com/rd-gg/abc")
+    if "d-I" in u: return TextResp(200, b"https://lh3.google.com/rd-gg/abc")
     if "rd-gg" in u: return TextResp(200, ORIG)
     return TextResp(200, JPG)
 c = OrigClient(); c._live_client = Live(route_orig)
@@ -297,15 +302,16 @@ class St:
 dead = Client([]); dead.account_status = St("UNAUTHENTICATED")
 check("session_dead detects signed-out client", gemweb.session_dead(dead) and not gemweb.session_dead(Client([])))
 
-# 22 native originals need a saved chat: saved, then exactly that chat deleted; 1k stays temporary
+# 22 native originals come from temporary chats too (=d-I): nothing to delete; 1k stays temporary
 c = OrigClient(); c._live_client = Live(route_orig); c.temps = []
 _gc = c.generate_content
 async def gc(prompt, temporary=None, **kw):
     c.temps.append(temporary); return await _gc(prompt, **kw)
 c.generate_content = gc
 saved, failed, notes = run(q(c, ["u"], image_type=RawImg))
-check("native: generated in a saved chat", c.temps == [False])
-check("native: that chat deleted afterwards", getattr(c, "deleted", []) == ["c_t"])
+check("native: generated in a temporary chat", c.temps == [True])
+check("native: no chat deleted afterwards (temporary chats never show up in the history)",
+      not getattr(c, "deleted", []))
 c2 = OrigClient(); c2._live_client = Live(route_orig); c2.temps = []
 _gc2 = c2.generate_content
 async def gc2(prompt, temporary=None, **kw):
@@ -316,7 +322,7 @@ check("1k: temporary chat, nothing deleted", c2.temps == [True] and not getattr(
 
 # 23 extra text hop before the image
 def route_2hops(u):
-    if "=d-I" in u: return TextResp(200, b"https://lh3.google.com/rd-gg/abc?alr=yes")
+    if "d-I" in u: return TextResp(200, b"https://lh3.google.com/rd-gg/abc?alr=yes")
     if "lh3.google.com/rd-gg" in u: return TextResp(200, b"https://lh3.googleusercontent.com/rd-gg/abc?alr=yes")
     if "googleusercontent.com/rd-gg" in u: return TextResp(200, ORIG)
     return TextResp(200, JPG)
@@ -324,7 +330,7 @@ c = OrigClient(); c._live_client = Live(route_2hops)
 saved, failed, notes = run(q(c, ["w"], image_type=RawImg))
 check("follows two text hops to the original", len(saved) == 1 and open(saved[0], "rb").read() == ORIG and not notes)
 def route_evil(u):
-    if "=d-I" in u: return TextResp(200, b"https://evil.example.com/x")
+    if "d-I" in u: return TextResp(200, b"https://evil.example.com/x")
     return TextResp(200, JPG)
 c = OrigClient(); c._live_client = Live(route_evil)
 saved, failed, notes = run(q(c, ["x"], image_type=RawImg))

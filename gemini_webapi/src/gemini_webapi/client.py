@@ -16,6 +16,7 @@ from textwrap import shorten
 from typing import Any, Optional
 
 import orjson as json
+from curl_cffi import CurlFollow, CurlHttpVersion
 from curl_cffi.requests import AsyncSession, BrowserTypeLiteral, Cookies, Response
 from curl_cffi.requests.exceptions import ReadTimeout
 
@@ -154,6 +155,18 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
     """
 
     __slots__ = [
+        # local patch (gemweb): transport switches and the reusable session state
+        "account_address",
+        "default_setup",
+        "gen_retries",
+        "heartbeat",
+        "page_retries",
+        "recovery_max_polls",
+        "recovery_waits",
+        "rpc_retries",
+        "state_source",
+        "temporary_recovery_polls",
+        "usage_after_generate",
         "_abuse_status",
         "_base_psid",
         "_cookie_source",
@@ -245,6 +258,23 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         self._usage_info: dict[str, Any] = {}
         self.kwargs = kwargs
         self._base_psid: str | None = None
+        # Local patch (gemweb): switches a caller may set before init(). The defaults keep the
+        # upstream behaviour; gemweb turns the library's own retries, the heartbeat and the
+        # usage read after each generation off, and reuses a saved session (setup "none").
+        self.account_address: str | None = None  # the address the signed-in page showed
+        self.default_setup: str = "full"  # init() without setup=: "full", "lean" or "none"
+        self.gen_retries: int = 5  # @running retries of _generate
+        self.rpc_retries: int = 2  # @running retries of _batch_execute
+        self.page_retries: int = 3  # tries per page load on a transient network error
+        self.heartbeat: bool = True  # ESY5D before every generation (and recovery poll)
+        self.usage_after_generate: bool = True  # jSf9Qc after every generation
+        self.recovery_waits: tuple[float, ...] | None = None  # None: fixed 10 s steps
+        # read_chat polls per dropped stream; None: poll until the recovery deadline (upstream)
+        self.recovery_max_polls: int | None = None
+        # upper bound for a temporary chat (nobody has confirmed read_chat can see one); None: no
+        # extra bound. The smaller of the two caps wins.
+        self.temporary_recovery_polls: int | None = 2
+        self.state_source: str | None = None  # "page" (page load) or "state" (reused)
 
         if cookies:
             self.cookies = _cookie_jar(cookies)
@@ -319,6 +349,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         impersonate: BrowserTypeLiteral = BROWSER_TYPE,
         verbose: bool = False,
         language: str | None = None,
+        setup: str | None = None,
+        state: dict | None = None,
     ) -> None:
         """Get SNlM0e value as access token. Without this token posting will fail with 400 bad request.
 
@@ -348,6 +380,14 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             Override the account's language, which Gemini uses to name models and to answer.
             A signed-in full cookie set makes Gemini answer in the account's language, so
             `"en"` keeps model names stable for callers that address them in English.
+        setup: `str`, optional
+            Local patch (gemweb). "full" (upstream): page load plus the eight setup RPCs.
+            "lean": page load plus ONE batchexecute (otAQ7b + GPRiHf: models, account status,
+            abuse status). "none": no request at all; reuse the session state already on the
+            client (see `apply_state` / `state`), only a fresh HTTP session is opened. "none"
+            without an access token falls back to "lean". Default: `default_setup`.
+        state: `dict`, optional
+            Local patch (gemweb): a saved `export_state()` to apply before setting up.
 
         """
         async with self._lock:
@@ -359,25 +399,54 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 self.verbose = verbose
                 self.watchdog_timeout = watchdog_timeout
                 self.impersonate = impersonate
-                init_session = await get_access_token(
-                    base_cookies=self.cookies,
-                    proxy=self.proxy,
-                    verbose=self.verbose,
-                    impersonate=impersonate,
-                    verify=self.kwargs.get("verify", True),
-                )
+                # Local patch (gemweb): setup modes, see the docstring.
+                mode = setup or self.default_setup or "full"
+                if mode not in ("full", "lean", "none"):
+                    raise ValueError(f"setup must be full, lean or none, not {mode!r}")
+                if state:
+                    self.apply_state(state)
+                if mode == "none" and not self.access_token:
+                    mode = "lean"  # nothing to reuse: one page load
+                if mode == "none":
+                    live = AsyncSession(
+                        impersonate=impersonate,
+                        proxy=self.proxy,
+                        allow_redirects=CurlFollow.SAFE,
+                        http_version=CurlHttpVersion.NONE,
+                        verify=self.kwargs.get("verify", True),
+                    )
+                    live.cookies.update(self._cookies)
+                    live.timeout = timeout
+                    self.client = live
+                    self._cookie_source = "State"
+                    if not self._base_psid and self._cookies:
+                        self._base_psid = extract_cookie_value(self._cookies, COOKIE_1PSID)
+                    if language:
+                        self.language = language
+                    self.state_source = "state"
+                else:
+                    init_session = await get_access_token(
+                        base_cookies=self.cookies,
+                        proxy=self.proxy,
+                        verbose=self.verbose,
+                        impersonate=impersonate,
+                        verify=self.kwargs.get("verify", True),
+                        max_retries=self.page_retries,
+                    )
 
-                init_session.client.timeout = timeout
-                self.client = init_session.client
-                self._cookie_source = init_session.cookie_source
-                self._cookies.update(self.client.cookies)
-                if not self._base_psid and self._cookies:
-                    self._base_psid = extract_cookie_value(self._cookies, COOKIE_1PSID)
-                self.access_token = init_session.access_token
-                self.build_label = init_session.build_label
-                self.session_id = init_session.session_id
-                self.language = language or init_session.language or DEFAULT_LANGUAGE
-                self.push_id = init_session.push_id or DEFAULT_PUSH_ID
+                    init_session.client.timeout = timeout
+                    self.client = init_session.client
+                    self._cookie_source = init_session.cookie_source
+                    self._cookies.update(self.client.cookies)
+                    if not self._base_psid and self._cookies:
+                        self._base_psid = extract_cookie_value(self._cookies, COOKIE_1PSID)
+                    self.access_token = init_session.access_token
+                    self.build_label = init_session.build_label
+                    self.session_id = init_session.session_id
+                    self.language = language or init_session.language or DEFAULT_LANGUAGE
+                    self.push_id = init_session.push_id or DEFAULT_PUSH_ID
+                    self.account_address = init_session.account_address
+                    self.state_source = "page"
                 self._sessionid = str(uuid.uuid4()).upper()
                 self._reqid = random.randint(10000, 99999)
 
@@ -390,7 +459,10 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 self.auto_refresh = auto_refresh
                 self.refresh_interval = refresh_interval
 
-                await self._init_rpc()
+                if mode == "full":
+                    await self._init_rpc()
+                elif mode == "lean":
+                    await self._init_rpc_lean()
                 self._running = True
 
                 if self.refresh_task:
@@ -591,6 +663,85 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             if self.verbose:
                 logger.debug(f"Failed to extract JSON from response: {e}")
 
+    async def _init_rpc_lean(self) -> None:
+        """Local patch (gemweb): ONE batchexecute instead of eight setup RPCs: user status
+        (models, account status) and abuse status. No usage read, no heartbeat, no chat list."""
+        response = await self._batch_execute(
+            [
+                RPCData(rpcid=GRPC.GET_USER_STATUS, payload="[1]"),
+                RPCData(rpcid=GRPC.GET_ABUSE_STATUS, payload="[]"),
+            ]
+        )
+        self._apply_user_status(response.text)
+        self._apply_abuse_status(response.text)
+
+    _STATE_FIELDS = (
+        "access_token",
+        "build_label",
+        "session_id",
+        "language",
+        "push_id",
+        "account_address",
+    )
+
+    def export_state(self) -> dict[str, Any]:
+        """Local patch (gemweb): what a later process needs to reuse this signed-in session
+        without a page load (holds the access token: keep it private)."""
+        state: dict[str, Any] = {f: getattr(self, f, None) for f in self._STATE_FIELDS}
+        state["account_status"] = getattr(self.account_status, "name", None)
+        state["abuse_status"] = self._abuse_status
+        state["models"] = [m.model_dump() for m in self._model_registry.values()]
+        return state
+
+    def apply_state(self, state: dict[str, Any]) -> None:
+        """Local patch (gemweb): take over a saved `export_state()`. Unknown or malformed
+        entries are skipped, never raised."""
+        if not isinstance(state, dict):
+            return
+        for field in self._STATE_FIELDS:
+            value = state.get(field)
+            if value is None or isinstance(value, str):
+                if field in ("language", "push_id") and not value:
+                    continue  # keep the defaults
+                setattr(self, field, value)
+        name = state.get("account_status")
+        if isinstance(name, str) and name in AccountStatus.__members__:
+            self.account_status = AccountStatus[name]
+        abuse = state.get("abuse_status")
+        if abuse is None or isinstance(abuse, dict):
+            self._abuse_status = abuse
+        models = state.get("models")
+        if isinstance(models, list):
+            registry: dict[str, AvailableModel] = {}
+            for entry in models:
+                try:
+                    model = AvailableModel.model_validate(entry)
+                except Exception:
+                    continue
+                registry[model.model_id] = model
+            self._model_registry = registry
+
+    def clone(self) -> "GeminiClient":
+        """Local patch (gemweb): a second connection of the same signed-in session: the same
+        cookies (copied), the same state and switches, its own HTTP session once `init()` runs
+        (setup "none": no request)."""
+        twin = GeminiClient(cookies=Cookies(self.cookies), proxy=self.proxy, **self.kwargs)
+        twin._base_psid = self._base_psid
+        for attr in (
+            "gen_retries",
+            "rpc_retries",
+            "page_retries",
+            "heartbeat",
+            "usage_after_generate",
+            "recovery_waits",
+            "recovery_max_polls",
+            "temporary_recovery_polls",
+        ):
+            setattr(twin, attr, getattr(self, attr))
+        twin.apply_state(self.export_state())
+        twin.default_setup = "none"
+        return twin
+
     async def _init_rpc(self) -> None:
         """Send initial RPC calls to set up the session."""
         await self._fetch_user_status()
@@ -618,8 +769,12 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 )
             ]
         )
+        self._apply_user_status(response.text)
 
-        for part_body in self._parse_rpc_results(response.text, GRPC.GET_USER_STATUS):
+    def _apply_user_status(self, response_text: str) -> None:
+        """Parse a GET_USER_STATUS answer (split out by the local gemweb patch, so one batch
+        can carry several setup RPCs)."""
+        for part_body in self._parse_rpc_results(response_text, GRPC.GET_USER_STATUS):
             status_code = get_nested_value(part_body, [14])
             self.account_status = AccountStatus.from_status_code(status_code)
 
@@ -812,8 +967,11 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 )
             ]
         )
+        self._apply_abuse_status(response.text)
 
-        for part_body in self._parse_rpc_results(response.text, GRPC.GET_ABUSE_STATUS):
+    def _apply_abuse_status(self, response_text: str) -> None:
+        """Parse a GET_ABUSE_STATUS answer (split out by the local gemweb patch)."""
+        for part_body in self._parse_rpc_results(response_text, GRPC.GET_ABUSE_STATUS):
             abuse_info = get_nested_value(part_body, [1])
 
             if not abuse_info:
@@ -1282,7 +1440,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
         file_data = None
         if files:
-            await self._sync_activity()
+            if self.heartbeat:  # local patch (gemweb): heartbeat can be switched off
+                await self._sync_activity()
 
             uploaded_urls = await asyncio.gather(
                 *(
@@ -1299,9 +1458,18 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 [[url], parse_file_name(file)]
                 for url, file in zip(uploaded_urls, files, strict=True)
             ]
+            # local patch (gemweb): let each upload settle before the message that uses it
+            # (GEMWEB_UPLOAD_WAIT seconds per file, default 1; 0 is off)
+            try:
+                _settle = max(0.0, float(os.environ.get("GEMWEB_UPLOAD_WAIT", "1")))
+            except ValueError:
+                _settle = 1.0
+            if _settle:
+                await asyncio.sleep(min(_settle * len(files), 30.0))
 
         try:
-            await self._sync_activity()
+            if self.heartbeat:  # local patch (gemweb)
+                await self._sync_activity()
 
             session_state = {
                 "last_texts": {},
@@ -1401,7 +1569,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
 
         file_data = None
         if files:
-            await self._sync_activity()
+            if self.heartbeat:  # local patch (gemweb): heartbeat can be switched off
+                await self._sync_activity()
 
             uploaded_urls = await asyncio.gather(
                 *(
@@ -1418,9 +1587,18 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 [[url], parse_file_name(file)]
                 for url, file in zip(uploaded_urls, files, strict=True)
             ]
+            # local patch (gemweb): let each upload settle before the message that uses it
+            # (GEMWEB_UPLOAD_WAIT seconds per file, default 1; 0 is off)
+            try:
+                _settle = max(0.0, float(os.environ.get("GEMWEB_UPLOAD_WAIT", "1")))
+            except ValueError:
+                _settle = 1.0
+            if _settle:
+                await asyncio.sleep(min(_settle * len(files), 30.0))
 
         try:
-            await self._sync_activity()
+            if self.heartbeat:  # local patch (gemweb)
+                await self._sync_activity()
 
             session_state = {
                 "last_texts": {},
@@ -1451,7 +1629,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     if isinstance(file, io.BytesIO):
                         file.close()
 
-    @running(retry=5)
+    @running(retry=5, attr="gen_retries")  # local patch (gemweb): client.gen_retries overrides
     async def _generate(
         self,
         prompt: str,
@@ -1464,6 +1642,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         deep_research: bool = False,
         extended_thinking: bool = False,
         image_tool: dict | None = None,
+        thinking_level: int | None = None,  # local patch (gemweb): explicit slot 80 / header tail value
         **kwargs,
     ) -> AsyncGenerator[ModelOutput, None]:
         """Internal method which actually sends content generation requests.
@@ -1552,6 +1731,10 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
         if self.session_id:
             params["f.sid"] = self.session_id
 
+        # local patch (gemweb): an explicit thinking level wins over extended_thinking (1 standard, 2 extended)
+        thinking = (thinking_level if isinstance(thinking_level, int) and not isinstance(thinking_level, bool)
+                    else (2 if extended_thinking else 1))
+
         while True:
             try:
                 inner_req_list: list[Any] = [None] * 81
@@ -1585,7 +1768,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 inner_req_list[61] = []
                 inner_req_list[68] = 1
                 inner_req_list[79] = 1
-                inner_req_list[80] = 2 if extended_thinking else 1
+                inner_req_list[80] = thinking  # local patch (gemweb)
 
                 uuid_val = str(uuid.uuid4()).upper()
 
@@ -1597,7 +1780,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                     model_number = model_header[-1] if model_header else None
                     if isinstance(model_number, int):
                         inner_req_list[79] = model_number
-                    model_header.append(2 if extended_thinking else 1)
+                    model_header.append(thinking)  # local patch (gemweb)
                     model_header.append(self._sessionid)
                     model_headers[MODEL_HEADER_KEY] = json.dumps(model_header).decode("utf-8")
 
@@ -2002,12 +2185,38 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                             )
 
                             poll_start_time = time.time()
+                            poll_round = 0  # local patch (gemweb): index into recovery_waits
+                            # local patch (gemweb): cap the read_chat polls of one dropped
+                            # stream (the deadline above still applies). A temporary chat gets
+                            # at most `temporary_recovery_polls`: nobody has confirmed read_chat
+                            # can see one. Past the cap the stream fails like a timed-out
+                            # recovery, so the caller's own retry policy decides what happens.
+                            max_polls = self.recovery_max_polls
+                            if temporary and self.temporary_recovery_polls is not None:
+                                max_polls = (
+                                    self.temporary_recovery_polls
+                                    if max_polls is None
+                                    else min(max_polls, self.temporary_recovery_polls)
+                                )
+                            if max_polls is not None:
+                                max_polls = max(0, int(max_polls))
+                            polls_sent = 0
 
                             while True:
-                                if (time.time() - poll_start_time) > recovery_deadline:
-                                    logger.warning(
-                                        f"[Recovery] Polling for {cid} timed out after {recovery_deadline}s."
-                                    )
+                                out_of_polls = max_polls is not None and polls_sent >= max_polls
+                                if out_of_polls or (
+                                    (time.time() - poll_start_time) > recovery_deadline
+                                ):
+                                    if out_of_polls:  # local patch (gemweb)
+                                        logger.warning(
+                                            f"[Recovery] Stopped polling for {cid} after "
+                                            f"{polls_sent} read_chat call(s) (cap {max_polls}, "
+                                            f"temporary={temporary})."
+                                        )
+                                    else:
+                                        logger.warning(
+                                            f"[Recovery] Polling for {cid} timed out after {recovery_deadline}s."
+                                        )
                                     await self.close()
                                     if has_generated_text:
                                         raise GeminiError(
@@ -2019,7 +2228,9 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                                             "read_chat polling timed out waiting for the model to finish. "
                                             "The original request may have been silently aborted by Google."
                                         )
-                                await self._sync_activity()
+                                if self.heartbeat:  # local patch (gemweb)
+                                    await self._sync_activity()
+                                polls_sent += 1  # local patch (gemweb): counted before the call
                                 recovered_history = await self.read_chat(cid)
                                 if (
                                     recovered_history
@@ -2084,10 +2295,18 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                                                 f"[Recovery] Recovered turn is not the target turn (target: {current_expected_rcid or 'NEW'}, got {rec_rcid}). Waiting..."
                                             )
 
+                                if max_polls is not None and polls_sent >= max_polls:
+                                    continue  # local patch (gemweb): cap reached, no idle wait
+                                waits = self.recovery_waits
+                                if waits:  # local patch (gemweb): backed-off waits
+                                    wait_for = float(waits[min(poll_round, len(waits) - 1)])
+                                    poll_round += 1
+                                else:
+                                    wait_for = sleep_time
                                 logger.debug(
-                                    f"[Recovery] Response not ready, waiting {sleep_time}s..."
+                                    f"[Recovery] Response not ready, waiting {wait_for}s..."
                                 )
-                                await asyncio.sleep(sleep_time)
+                                await asyncio.sleep(wait_for)
                             break
                         elif deep_research and cid:
                             # Confirming a research plan legitimately ends the stream without
@@ -2156,7 +2375,8 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
                 ) from e
 
         # Refresh usage info after generation to update remaining credits and usage level
-        await self._fetch_usage_info()
+        if self.usage_after_generate:  # local patch (gemweb): switchable, gemweb turns it off
+            await self._fetch_usage_info()
 
     def _parse_candidate(
         self, candidate_data: list[Any], cid: str, rid: str, rcid: str
@@ -2363,7 +2583,7 @@ class GeminiClient(ChatMixin, GemMixin, ResearchMixin):
             logger.debug("_get_full_size_image Could not retrieve full size URL via RPC.")
             return None
 
-    @running(retry=2)
+    @running(retry=2, attr="rpc_retries")  # local patch (gemweb): client.rpc_retries overrides
     async def _batch_execute(
         self,
         payloads: list[RPCData],

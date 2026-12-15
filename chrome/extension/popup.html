@@ -17,18 +17,21 @@
   #acct-note { color: #555; margin: 6px 0 0; word-wrap: break-word; }
   #acct-note.ok { color: #1e7e34; }
   #acct-note.bad { color: #c0392b; }
+  #bridge { color: #555; margin: 12px 0 0; padding-top: 10px; border-top: 1px solid #ddd; word-wrap: break-word; }
 </style></head>
 <body>
   <h1>gemweb sign-in feed</h1>
   <div id="state">No hand-over yet</div>
   <div id="detail"></div>
   <button id="send">Send now</button>
-  <h2>Account gemweb uses</h2>
+  <h2>Account selection</h2>
   <div class="row">
     <select id="account" disabled><option>Loading accounts</option></select>
     <button id="look" title="Look up the accounts again">Refresh</button>
   </div>
-  <div id="acct-note"></div>
+  <div id="acct-note" role="status"></div>
+  <div id="bridge"></div>
+  <p class="note">3gen V1 headless uses its own browser. It can run with zero extension tabs.</p>
   <p class="note">Sends this profile's Gemini sign-in to gemweb on this PC only. To fill the account menu, gemweb opens gemini.google.com with that sign-in (at most once a day, or when you click Refresh).</p>
   <script src="popup.js"></script>
 </body></html>

@@ -2,7 +2,7 @@
 
 This folder is a modified copy of [Gemini-API](https://github.com/HanaokaYuzu/Gemini-API) by
 UZQueen (AGPL-3.0, see `LICENSE`), taken at upstream commit `f14269a` (v2.1.1 plus 8 commits).
-The changes below were made between 30 November and 9 December 2026.
+The changes below were made between 30 November and 10 December 2026.
 
 From two upstream pull requests, by their authors:
 
@@ -30,3 +30,30 @@ Made for gemweb (9 December 2026):
   copy has no git history, and a package filter that includes the subpackages.
 - This notice, and a pointer to it at the top of `README.md`.
 - The `.github` and `.vscode` folders were left out.
+
+Made for gemweb 2 (9 and 10 December 2026), so that the caller controls how many requests go out.
+Files: `client.py`, `utils/decorators.py`, `utils/get_access_token.py`.
+
+- New `GeminiClient` attributes, set before `init()`: `gen_retries`, `rpc_retries` and
+  `page_retries` (the library's own retries), `heartbeat` (the activity call before a generation or
+  upload), `usage_after_generate` (the usage read after a generation), `recovery_waits` and
+  `recovery_max_polls` (the polling after a dropped stream). Their defaults keep the upstream
+  behaviour.
+- `temporary_recovery_polls` (default 2) caps that polling for temporary chats. This default
+  differs from upstream, which polls until the recovery deadline.
+- `init()` takes `setup` and `state`. `"full"` is the upstream sign-in; `"lean"` is one page load
+  plus one batch of two status calls; `"none"` reuses a saved session without any request.
+- New `export_state()`, `apply_state()` and `clone()`, to save a signed-in session (it holds the
+  access token) and to open further connections on it.
+- The user status and abuse status parsing moved into their own methods, so one batch can carry
+  both.
+- The account's address is read from the signed-in page (`account_address`).
+- Generation calls accept an explicit `thinking_level`.
+- `running()` in `utils/decorators.py` can take its retry count from a client attribute, and
+  `get_access_token()` takes `max_retries`.
+
+## December 2026
+
+The client waits briefly after uploads before referencing the uploaded files in a message.
+The wait is configurable with `GEMWEB_UPLOAD_WAIT` and capped at 30 seconds per message.
+The custom model example in the library README uses a placeholder request ID.

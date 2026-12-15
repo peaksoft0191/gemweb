@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
 import shutil
 import subprocess
 import sys
@@ -357,7 +358,7 @@ async def main():
 
     code, out = run("models", "--account", MINE)
     check("--account <address> with a command it does not cover is refused with the way out",
-          code != 0 and "works with gen, doctor and mcp" in out, out)
+          code != 0 and "works with gen, doctor, usage and mcp" in out, out)
     code, out = run("gen", "x", "--account", "nobody")
     check("--account with neither a number nor an address is refused", code != 0 and "number or a Google address" in out, out)
     reset(pin=MINE, account=3)
@@ -372,7 +373,7 @@ async def main():
     reset()
     code, out = run("--help")
     check("the help names the accounts command and set-account by address",
-          "gemweb.py accounts" in out and "set-account you@gmail.com" in out and "chrome/extension" in out)
+          "gemweb.py accounts" in out and "set-account you@example.com" in out and "chrome/extension" in out)
 
     # the folder, and a forwarder if one is named
     check("the Chrome extension and its helper are found in the gemweb folder",

@@ -4,6 +4,7 @@ Gemini clients stubbed: no network, and the private folder is a fresh temp folde
 import asyncio
 import json
 import os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,10 @@ os.environ.pop("GEMINI_ACCOUNT_INDEX", None)
 BIN = str(Path(__file__).resolve().parent.parent)
 sys.path.insert(0, BIN)
 import gemweb  # noqa: E402
+# These fakes answer every message with one image, so the MCP mechanics below (background jobs,
+# check_job, cancel, progress) run one image per message; batching has its own tests
+# (test_integration.py).
+gemweb.BATCH_DEFAULT = 1
 
 CAP = gemweb.MCP_MAX_JOBS
 OUT = ROOT / "out"
@@ -63,6 +68,7 @@ class Client:
 DRIVER = FAKES + r'''
 sys.path.insert(0, sys.argv[2])
 import gemweb
+gemweb.BATCH_DEFAULT = 1  # one image per message: these fakes answer every message with one image
 import gemini_webapi.types.image as image_mod
 MODE.update(sys.argv[1].split(","))
 class FakePool:
@@ -175,13 +181,16 @@ def schema_checks():
           props["prompts"]["maxItems"] == 100 and props["count"]["maximum"] == 100 and props["count"]["minimum"] == 1
           and "100" in props["count"]["description"], str(props["count"]))
     d = tool["description"]
-    check("tool description: 100 jobs, 4 at a time, about 37 s each, roughly 10 s per image, saved as each finishes",
-          all(x in d for x in ("100 jobs", "4 at a time", "37 s", "10 s per image", "as each job finishes")), d)
+    # the agent text of the batching phase (MCP_AND_CLI.md 1.1): one call per request, word for word, edit_of
+    check("tool description: up to 100 images per call, all in ONE call, word for word, edit_of, paths in item order",
+          all(x in d for x in ("100 images per call", "ONE call", "word for word", "edit_of",
+                               "Paths come back in item order", "Nothing is ever upscaled")), d)
     check("schema: background is an optional switch, and the description says more than 8 jobs answer with a job id "
           "for check_job; check_job takes job_id, wait_seconds (0 to 50) and all; cancel_job needs job_id",
-          props["background"]["type"] == "boolean" and "more than 8 jobs" in d and "check_job" in d
+          props["background"]["type"] == "boolean" and "more than 8 answers at once with a job id" in d
+          and "check_job" in d
           and gemweb.MCP_BACKGROUND_OVER == 8
-          and [t["name"] for t in gemweb.TOOLS] == ["generate_image", "list_resolutions", "check_job", "cancel_job"]
+          and [t["name"] for t in gemweb.TOOLS] == ["generate_image", "list_resolutions", "check_job", "cancel_job", "check_usage"]
           and gemweb.TOOLS[2]["inputSchema"]["properties"]["wait_seconds"]["maximum"] == 50
           and set(gemweb.TOOLS[2]["inputSchema"]["properties"]) == {"job_id", "wait_seconds", "all"}
           and gemweb.TOOLS[3]["inputSchema"]["required"] == ["job_id"], d)
@@ -206,7 +215,7 @@ def big_batch_checks():
     check("initialize, tools/list and ping are answered next to the running batches",
           r.reply(1) and r.reply(2) and r.reply("p-end")
           and [t["name"] for t in r.reply(2)["result"]["tools"]]
-          == ["generate_image", "list_resolutions", "check_job", "cancel_job"])
+          == ["generate_image", "list_resolutions", "check_job", "cancel_job", "check_usage"])
     t100 = r.text("c100")
     check("100 jobs (100 prompts) are accepted and all 100 files are saved",
           t100.startswith(f"Saved {CAP} file(s):") and r.is_error("c100") is False and files_exist(t100, CAP), t100[:200])

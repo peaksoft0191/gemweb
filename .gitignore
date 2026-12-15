@@ -3,6 +3,7 @@ __pycache__/
 
 # the library's venv (created during setup, see README)
 gemini_webapi/.venv/
+.venv/
 
 # written by `gemweb.py chrome-setup` with this PC's paths
 chrome/host/run_host.bat
@@ -10,10 +11,84 @@ chrome/host/com.gemweb.cookies.json
 
 # image output and test leftovers
 gemini_web_images/
+/out/
+/items.json
+*.prompt.txt
 tests/*_out/
 tests/*_private/
 
-# never commit a sign-in
-cookies.json
-*.cookies.txt
+# an optional library copy under test
+/lib/
+
+# never commit a sign-in: cookie files, cookie exports, the library's cookie cache, request captures
+cookies.json*
+*cookies*.json
+*cookies*.txt
+*.cookies
+.cached_*
+*.har
+.env
+.env.*
+
+# gemweb's private folder, and its files if GEMWEB_PRIVATE ever points inside this checkout
 .gemini_webapi_private/
+session_cache.json
+settings.json
+accounts.json
+signed_out.json
+pace.json
+backoff.json
+pin_ok
+last_rotate
+chrome_feed_seen
+chrome_feed_owner
+chat_records/
+working_chats/
+slots/
+logs/
+*.jsonl
+*.log
+
+# extension signing keys and packages
+*.pem
+*.key
+*.crx
+
+# local agent and editor settings
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+
+# Browser worker dependencies and runtime state
+node_modules/
+headless/Browser/
+headless/client-*
+headless/worker.json*
+headless/ready.json*
+headless/*.lock.tmp
+**/User Data/
+**/Local State
+**/Network/Cookies*
+**/Login Data*
+*.sqlite*
+*.db
+*.pfx
+*.p12
+*.jwk
+*.token
+*.session
+*.dump
+*.bak
+*.tmp
+*.zip
+*.7z
+artifacts/
+output/
+outputs/
+screenshots/
+private/
+.local/
+.codex/
+.t3/
+*.local.json
+tests/.cache/

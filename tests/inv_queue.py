@@ -17,6 +17,7 @@ import io
 import itertools
 import json
 import os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
 import random
 import re
 import shutil
@@ -318,6 +319,10 @@ def newdir(name):
 
 async def rq(pool, jobs, parallel=4, out=None, temporary=True, image_type=Img, **kw):
     kw.setdefault("echo", False)
+    try:  # each run starts outside a backoff: a block or usage limit an earlier case tripped is not its business
+        gemweb.BACKOFF_FILE.unlink()
+    except OSError:
+        pass
     return await gemweb.run_queue(pool, jobs, parallel, out or newdir("out"), None, temporary,
                                   image_type, **kw)
 
@@ -1256,7 +1261,7 @@ async def q11():
     all_suf = ["=d", "=s0", "=s2048-rj", "=s1024-rj", ""]
     excs = [OSError, RuntimeError, KeyError, GemTimeout, AuthError, ConnectionResetError, ValueError, TypeError,
             AttributeError, MemoryError, asyncio.TimeoutError, gemweb.DownloadError, gemweb.QueueStop]
-    bad, cases, gets = [], 0, 0
+    bad, cases, gets, held_cases = [], 0, 0, 0
     for case in range(3000):
         cases += 1
         gemweb.DL_ATTEMPTS = da = rnd.randint(1, 4)
@@ -1278,7 +1283,43 @@ async def q11():
         def acceptable(r):
             return (isinstance(r, Resp) and r.status_code == 200 and r.content and gemweb.sniff(r.content)
                     and (gemweb.sniff(r.content) == ".gif") == want_gif and len(r.content) > 500)
+        def for_now(r):
+            # a failure that may pass on the next try: an exception, a 5xx, 408, 425 or 429
+            return isinstance(r, BaseException) or r.status_code >= 500 or r.status_code in (408, 425, 429)
+
+        def spec():
+            """Reference rule (Q12 fix kept Q11's contract otherwise): the suffixes are tried in list order
+            on every attempt and the first acceptable answer wins, unless a better suffix before it in the
+            same attempt failed only for now. That lower copy is then held, and the next attempts try only
+            those better suffixes again; the hold is returned once none of them is left or the attempts
+            run out. A backoff (QueueStop) ends the download at once. -> (kind, value, suffix order, sleeps)"""
+            j, held, todo, sleeps, order = 0, None, list(sufs), 0, []
+            for attempt in range(da):
+                if attempt:
+                    sleeps += 1
+                again = []
+                for suf in todo:
+                    r = plan[j]
+                    j += 1
+                    order.append(suf)
+                    if isinstance(r, gemweb.QueueStop):
+                        return "stop", None, order, sleeps
+                    if acceptable(r):
+                        if not again:
+                            return "ok", (r.content, suf), order, sleeps
+                        held = (r.content, suf)
+                        break
+                    if for_now(r):
+                        again.append(suf)
+                if held is not None:
+                    if not again:
+                        return "ok", held, order, sleeps
+                    todo = again
+            return ("ok", held, order, sleeps) if held is not None else ("fail", None, order, sleeps)
+        kind, value, order, sleeps = spec()
         hit = next((j for j, r in enumerate(plan) if acceptable(r)), None)
+        if kind == "ok" and hit is not None and value[1] != sufs[hit % len(sufs)]:
+            held_cases += 1  # the rule kept a better copy than the first acceptable answer
         live = Live()
         live.route = lambda u, live=live, plan=plan: plan[len(live.urls) - 1]
         cl = types.SimpleNamespace(_live_client=live, _running=True)
@@ -1286,21 +1327,32 @@ async def q11():
         why = None
         try:
             got = await gemweb.download(cl, url, sufs, want_gif)
-            if hit is None:
+            if kind == "stop":
+                why = "returned although a backoff (QueueStop) came first"
+            elif kind == "fail":
                 why = "returned although no response was acceptable"
-            elif got != (plan[hit].content, sufs[hit % len(sufs)]) or len(live.urls) != hit + 1:
-                why = f"returned suffix {got[1]!r} after {len(live.urls)} GETs, expected index {hit}"
-            elif len(CLOCK.sleeps) - n0 != hit // len(sufs):
-                why = f"{len(CLOCK.sleeps) - n0} sleeps before a success in attempt {hit // len(sufs)}"
+            elif got != value or len(live.urls) != len(order):
+                why = (f"returned suffix {got[1]!r} after {len(live.urls)} GETs, expected {value[1]!r} after "
+                       f"{len(order)}")
+            elif len(CLOCK.sleeps) - n0 != sleeps:
+                why = f"{len(CLOCK.sleeps) - n0} sleeps before the success, expected {sleeps}"
+            elif not any(acceptable(r) for r in plan[:len(order)]):
+                why = "returned bytes no acceptable response carried"
+        except gemweb.QueueStop:
+            if kind != "stop":
+                why = "raised QueueStop without one in the plan before an acceptable answer"
+            elif len(live.urls) != len(order):
+                why = f"a backoff must end the download at once: {len(live.urls)} GETs, expected {len(order)}"
         except gemweb.DownloadError:
-            if hit is not None:
+            if kind == "ok":
                 why = "DownloadError although an acceptable response existed"
+            elif kind == "stop":
+                why = "DownloadError although a backoff (QueueStop) must propagate"
             elif len(live.urls) != da * len(sufs):
                 why = f"{len(live.urls)} GETs, expected {da * len(sufs)}"
         except Exception as e:
             why = f"raised {type(e).__name__}"
-        if len(live.urls) > da * len(sufs) or any(
-                u != base + sufs[j % len(sufs)] for j, u in enumerate(live.urls)):
+        if len(live.urls) > da * len(sufs) or live.urls != [base + x for x in order][:len(live.urls)]:
             why = f"wrong GET order or count: {live.urls[:4]}"
         gets += len(live.urls)
         if why:
@@ -1320,8 +1372,11 @@ async def q11():
     if bad:
         return "COUNTEREXAMPLE", f"download contract broken in {len(bad)} of {cases}; input={short(bad[0], 240)}"
     return "HELD", (
-        f"download returns an accepted (bytes, suffix) or raises DownloadError, tries suffixes in list order, uses "
-        f"at most DL_ATTEMPTS x len(suffixes) GETs and picks exactly the first acceptable response (property, "
+        f"download returns an accepted (bytes, suffix) or raises DownloadError (a backoff QueueStop propagates at "
+        f"once, never swallowed), tries suffixes in list order, uses "
+        f"at most DL_ATTEMPTS x len(suffixes) GETs and picks the first acceptable response, except that a lower copy "
+        f"found after a better suffix failed only for now is held while those better suffixes are tried again "
+        f"(Q12; {held_cases} cases kept a better copy) (property, "
         f"{cases} cases, {gets} GETs, 13 exception types, DL_ATTEMPTS 1 to 4). Edges: {edge} (a non str url is an "
         f"unchecked precondition); a closed client was initialised again before the GET: inits={c.inits}")
 
@@ -1691,31 +1746,26 @@ async def q16():
             c.delete_chat = dc
             saved, failed, notes = await rq(c, ["x"], 1, d, temporary=temporary, size=size, image_tool=tool)
             why = None
-            if any(t != (temporary and not cleanup) for t in c.temps):
-                why = f"temporary flag sent {c.temps}"
-            want_del = [cid for cid in c.cids if cid] if cleanup else []
-            if c.deleted != want_del:
-                why = f"deleted {c.deleted}, expected {want_del}"
-            if cleanup and scen == "ok" and (len(saved) != 1 or at_delete != [[Path(saved[0]).name]]):
-                why = f"delete ran before the file was stored: {at_delete}"
-            if scen == "delete raises" and cleanup and not (
-                    len(saved) == 1 and any("could not remove" in n for n in notes)):
-                why = "failed delete not reported as a note, or the job was lost"
+            if any(t != temporary for t in c.temps):
+                why = f"temporary flag sent {c.temps}, asked {temporary}"
+            if c.deleted:
+                why = f"deleted {c.deleted}; new runs never delete"
+            if any("could not remove" in n for n in notes):
+                why = f"a removal note for a run that deletes nothing: {notes}"
             if scen == "empty then ok" and not is_gif and c.total != 2:
                 why = f"expected a retry, saw {c.total} calls"
             if why:
                 bad.append((temporary, size, is_gif, scen, why))
-    # same client: a pool of 2 clients, 6 jobs, each chat deleted by the client that made it
+    # a pool of 2 clients, 6 jobs: nothing is deleted on any client
     clients = [Client(), Client()]
     await rq(started_pool(clients), [f"j{i}" for i in range(6)], 4, newdir("q16p"))
-    pool_ok = all(sorted(c.deleted) == sorted(c.cids) and c.total for c in clients) \
-        and sum(c.total for c in clients) == 6
+    pool_ok = all(not c.deleted and c.total for c in clients) and sum(c.total for c in clients) == 6
     if bad or not pool_ok:
         return "COUNTEREXAMPLE", f"cleanup table broken; input={short(bad[:2], 240)} pool_ok={pool_ok}"
-    return "PROVED", (f"cleanup == temporary and native and not gif; the temporary flag sent is (temporary and not "
-                      f"cleanup); each returned chat id is deleted exactly once on its own client, after the store, "
-                      f"also when finish raises, on every retry, and never when cleanup is off (exhaustive, {cases} "
-                      f"cases: 12 flag rows x 5 scenarios, plus a 2 client pool run)")
+    return "PROVED", (f"the temporary flag sent is exactly the one asked for (native stills too: their original "
+                      f"comes through =d-I); no chat is ever deleted and no removal note is written, also when finish "
+                      f"raises and on every retry (exhaustive, {cases} cases: 12 flag rows x 5 scenarios, plus a 2 "
+                      f"client pool run)")
 
 
 # ================================================================ Q17

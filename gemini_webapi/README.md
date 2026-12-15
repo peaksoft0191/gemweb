@@ -1,7 +1,7 @@
 <!-- markdownlint-disable MD033 MD041 -->
 
 > **Modified copy for gemweb.** This folder is a changed version of Gemini-API. The changes are
-> listed in [GEMWEB_CHANGES.md](GEMWEB_CHANGES.md). The rest of this file is the original README.
+> listed in [GEMWEB_CHANGES.md](GEMWEB_CHANGES.md). The rest of this file is the upstream README, with the sign-in text changed by pull request 384.
 
 <p align="center">
     <img src="https://raw.githubusercontent.com/HanaokaYuzu/Gemini-API/master/assets/banner.png" width="55%" alt="Gemini Banner" align="center">
@@ -379,7 +379,7 @@ You can also pass custom model header strings directly to access models that are
 custom_model = {
     "model_name": "xxx",
     "model_header": {
-        "x-goog-ext-525001261-jspb": '[1,null,null,null,"fbb127bbb056c959",null,null,0,[4,5,6,8],null,null,1,null,null,1,1,"EA3C5672-E422-4A5F-BE26-B5B57D3B9AC3"]',
+        "x-goog-ext-525001261-jspb": '[1,null,null,null,"fbb127bbb056c959",null,null,0,[4,5,6,8],null,null,1,null,null,1,1,"<request-id>"]',
         "x-goog-ext-73010989-jspb": "[0]",
         "x-goog-ext-73010990-jspb": "[0,0,0]",
     },

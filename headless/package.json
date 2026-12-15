@@ -1,0 +1,1 @@
+{"name":"gemweb-headless","version":"1.0.0","private":true,"description":"Local hidden worker for gemweb","engines":{"node":">=20"},"dependencies":{"playwright-core":"1.61.1"}}

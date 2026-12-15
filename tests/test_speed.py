@@ -13,6 +13,7 @@ Private folder: a fresh unique folder under GEMWEB_TEST_SCRATCH (or the system t
 import asyncio
 import json
 import os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
 import statistics
 import sys
 import tempfile
@@ -36,6 +37,7 @@ T_GEN = (0.14 + 34.27 + 0.20) * SCALE      # sync RPC + stream + usage RPC, all 
 T_RPC = 0.42 * SCALE                       # c8o8Fe
 T_HOPS = (0.15 * SCALE, 0.11 * SCALE, 0.11 * SCALE)
 T_DELETE = 1.35 * SCALE
+T_DL = 0.37 * SCALE                        # one =d-I GET of the original (about the three hops' time)
 SEQUENTIAL = T_GEN + T_RPC + sum(T_HOPS) + T_DELETE   # one native job, today's order of phases
 
 results = []
@@ -107,7 +109,7 @@ async def queue_overhead(n, body):
     saved, failed, _ = await gemweb.run_queue(c, ["a bowl of fruit on a table"] * n, 4, OUT / f"a{n}_{len(body)}",
                                               None, True, Img, echo=False)
     dt = time.perf_counter() - t
-    assert len(saved) == n and not failed and len(c.deleted) == n
+    assert len(saved) == n and not failed and not c.deleted  # temporary chats: nothing to delete
     return dt
 
 
@@ -183,7 +185,7 @@ class ModelClient:
     def __init__(s):
         s._running, s._live_client = True, s
         s.active = s.peak = 0
-        s.deleted, s.generated = [], []
+        s.deleted, s.generated, s.rpcs = [], [], 0
 
     async def init(s, **kw):
         s._running = True
@@ -204,12 +206,16 @@ class ModelClient:
         return Out([RawImg(k)], cid=f"c_{k}")
 
     async def _batch_execute(s, reqs):
+        s.rpcs += 1
         await asyncio.sleep(T_RPC)
         body = json.dumps([["wrb.fr", "c8o8Fe", json.dumps(["https://lh3.googleusercontent.com/gg/ORIG"])]])
         return RpcResp(")]}'\n\n" + str(len(body) + 2) + "\n" + body + "\n")  # length counts both newlines
 
     async def get(s, url, headers=None):
-        if "=d-I" in url:
+        if url.endswith("/gg/x" + gemweb.ORIGINAL_SUFFIX):  # the image's own link: the original in one GET
+            await asyncio.sleep(T_DL)
+            return Resp(200, ORIG)
+        if "d-I" in url:
             await asyncio.sleep(T_HOPS[0])
             return Resp(200, b"https://lh3.google.com/rd-gg/abc?alr=yes")
         if "lh3.google.com/rd-gg" in url:
@@ -240,17 +246,16 @@ extra1 = wall1 - T_GEN
 check("1 native job: no slower than today's sequential flow", wall1 <= SEQUENTIAL * 1.08 + 0.1,
       f"{wall1:.2f} s scaled; beyond generation {extra1:.2f} s = {extra1 / SCALE:.1f} s real-equivalent "
       f"(sequential model {(SEQUENTIAL - T_GEN) / SCALE:.1f} s)")
-check("1 native job: original saved, working chat deleted, no notes",
+check("1 native job: original saved in one GET (=d-I), no RPC, nothing deleted, no notes",
       len(saved) == 1 and not failed and not notes and open(saved[0], "rb").read() == ORIG
-      and clients[0].deleted == clients[0].generated)
+      and clients[0].deleted == [] and clients[0].rpcs == 0)
 
 wall5, saved, failed, notes, clients = asyncio.run(model_run(5, 4))
 check("5 native jobs on 4 connections: no slower than two sequential cycles", wall5 <= 2 * SEQUENTIAL * 1.08 + 0.2,
       f"{wall5:.2f} s scaled = {wall5 / SCALE:.0f} s real-equivalent (two cycles {2 * SEQUENTIAL / SCALE:.0f} s)")
-check("5 native jobs: all saved, each working chat deleted once, one job per connection at a time",
+check("5 native jobs: all saved, nothing deleted, one job per connection at a time",
       len(saved) == 5 and not failed and all(c.peak <= 1 for c in clients)
-      and sorted(x for c in clients for x in c.deleted) == sorted(x for c in clients for x in c.generated)
-      and len({x for c in clients for x in c.deleted}) == 5)
+      and not any(c.deleted for c in clients) and sum(len(c.generated) for c in clients) == 5)
 
 
 # ---------------------------------------------------------------- C. pool start model
@@ -281,8 +286,9 @@ async def pool_start(n):
     t = time.perf_counter()
     p = await gemweb.Pool(n).start()
     dt = time.perf_counter() - t
+    made = len(p.clients)
     await p.close()
-    return dt, len(p.clients)
+    return dt, made
 
 
 try:
@@ -291,6 +297,50 @@ try:
     d4, _ = asyncio.run(pool_start(4))
     check("Pool(4).start: no slower than the 0.4 s stagger plus one login", d4 <= 1.2 + T_INIT + 0.25,
           f"{d4:.2f} s with a {T_INIT:.2f} s login (pure stagger today: 1.2 s)")
+finally:
+    gemini_webapi.GeminiClient = real_client
+
+# the patched library: one page load + one batch for the lead, clones for the others, the saved
+# session reused by the next run (no request at all)
+T_LEAN = (0.31 + 0.14) * SCALE  # page load + ONE setup batch
+
+
+class FakeStateful(FakeGemini):
+    logins = 0
+
+    def __init__(s, cookies=None):
+        super().__init__(cookies)
+        s.access_token = s.account_address = None
+        s.default_setup = "full"
+
+    async def init(s, setup=None, state=None, **kw):
+        if state:
+            s.access_token = state.get("access_token")
+        if (setup or s.default_setup) == "none" and s.access_token:
+            s._running = True  # a reused session: no request
+            return
+        FakeStateful.logins += 1
+        await asyncio.sleep(T_LEAN)
+        s.access_token, s._running = "tok", True
+
+    def export_state(s):
+        return {"access_token": s.access_token, "account_address": None}
+
+    def clone(s):
+        twin = FakeStateful()
+        twin.access_token, twin.default_setup = s.access_token, "none"
+        return twin
+
+
+gemini_webapi.GeminiClient = FakeStateful
+try:
+    d4c, n4 = asyncio.run(pool_start(4))
+    check("Pool(4).start with clones: one lean login plus under 0.25 s, no stagger",
+          d4c <= T_LEAN + 0.25 and n4 == 4 and FakeStateful.logins == 1,
+          f"{d4c:.2f} s, {FakeStateful.logins} login(s) with a {T_LEAN:.2f} s login")
+    d4r, n4 = asyncio.run(pool_start(4))
+    check("the next run reuses the saved session: Pool(4).start under 0.15 s and no login",
+          d4r <= 0.15 and n4 == 4 and FakeStateful.logins == 1, f"{d4r:.2f} s, {FakeStateful.logins} login(s)")
 finally:
     gemini_webapi.GeminiClient = real_client
 

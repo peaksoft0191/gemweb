@@ -83,6 +83,9 @@ class InitSession(NamedTuple):
     push_id: str | None
     client: AsyncSession
     cookie_source: str
+    # Local patch (gemweb): the Google address the signed-in page shows ("oPEP7c"), lowercase,
+    # or None. Read from the same page load, so the account pin needs no extra request.
+    account_address: str | None = None
 
 
 _DOMAIN_NAME = "google.com"
@@ -94,6 +97,17 @@ _BUILD_LABEL_RE = re.compile(r'"cfb2h":\s*"(.*?)"')
 _SESSION_ID_RE = re.compile(r'"FdrFJe":\s*"(.*?)"')
 _LANGUAGE_RE = re.compile(r'"TuX5cc":\s*"(.*?)"')
 _PUSH_ID_RE = re.compile(r'"qKIAYe":\s*"(.*?)"')
+_ACCOUNT_ADDRESS_RE = re.compile(r'"oPEP7c":\s*"([^"]+)"')  # local patch (gemweb)
+
+
+def _extract_address(response: Response) -> str | None:
+    """Local patch (gemweb): the account address on the signed-in page, lowercase, or None."""
+    try:
+        m = _ACCOUNT_ADDRESS_RE.search(response.text or "")
+    except Exception:
+        return None
+    found = m.group(1).strip().lower() if m else ""
+    return found if "@" in found else None
 
 
 def _jar_signature(jar: Cookies) -> frozenset[tuple[str, str]]:
@@ -261,6 +275,7 @@ async def get_access_token(
     verbose: bool = False,
     impersonate: BrowserTypeLiteral = BROWSER_TYPE,
     verify: bool = True,
+    max_retries: int = 3,
 ) -> InitSession:
     """Send a get request to gemini.google.com for each group of available cookies and return
     the value of "SNlM0e" as access token on the first successful request.
@@ -287,6 +302,8 @@ async def get_access_token(
         Allow to customize client, default to BROWSER_TYPE.
     verify: `bool`, optional
         Whether to verify SSL certificates.
+    max_retries: `int`, optional
+        Local patch (gemweb): attempts per page load on a transient network error (1 = no retry).
 
     Returns
     -------
@@ -457,7 +474,7 @@ async def get_access_token(
                 try:
                     response = await execute_with_retry(
                         _send,
-                        max_retries=3,
+                        max_retries=max(1, int(max_retries)),
                         factor=1.5,
                         is_transient=is_transient_network_error,
                         on_retry=_on_retry,
@@ -481,7 +498,7 @@ async def get_access_token(
                             continue
                         if verbose:
                             logger.debug(f"Init attempt ({attempts}) from {group_name} succeeded.")
-                        return payload, group_name
+                        return payload, group_name, _extract_address(response)
                     if verbose:
                         logger.debug(
                             f"Init attempt ({attempts}) from {group_name} returned no init values."
@@ -521,8 +538,10 @@ async def get_access_token(
             return None
 
         if result := await try_jars(cookie_jars_to_test):
-            payload, group_name = result
-            return InitSession(*payload, client=client, cookie_source=group_name)
+            payload, group_name, address = result
+            return InitSession(
+                *payload, client=client, cookie_source=group_name, account_address=address
+            )
 
         # Phase 3: Fall back to a preflight request for consent/anonymous cookies, then
         # retry the same groups completed with the missing cookies, and finally guest mode
@@ -542,7 +561,7 @@ async def get_access_token(
 
             preflight_cookies = await execute_with_retry(
                 _fetch_preflight,
-                max_retries=3,
+                max_retries=max(1, int(max_retries)),
                 factor=1.5,
                 is_transient=is_transient_network_error,
                 on_retry=lambda e, attempt, delay: (
@@ -578,8 +597,10 @@ async def get_access_token(
             ]
             retries.append((Cookies(preflight_cookies), "Guest"))
             if result := await try_jars(retries):
-                payload, group_name = result
-                return InitSession(*payload, client=client, cookie_source=group_name)
+                payload, group_name, address = result
+                return InitSession(
+                    *payload, client=client, cookie_source=group_name, account_address=address
+                )
 
         raise AuthError(
             f"Failed to initialize client after {attempts} attempts. SECURE_1PSIDTS "

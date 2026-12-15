@@ -286,7 +286,7 @@ async def _init_client(client: Any) -> None:
     await client.init(**kwargs)
 
 
-def running(retry: int = 0) -> Callable:
+def running(retry: int = 0, attr: str | None = None) -> Callable:
     """Decorator to check if GeminiClient is running before making a request.
     Supports both regular async functions and async generators.
 
@@ -294,8 +294,19 @@ def running(retry: int = 0) -> Callable:
     ----------
     retry: `int`, optional
         Max number of retries when transient network or API errors occur.
+    attr: `str`, optional
+        Local patch (gemweb): name of a client attribute that overrides `retry` at call time
+        (e.g. "gen_retries" / "rpc_retries"), so a caller can switch the library's own
+        retries off (0) and keep its own retry policy instead.
 
     """
+
+    def retries_for(client) -> int:
+        if attr:
+            value = getattr(client, attr, None)
+            if type(value) is int and value >= 0:
+                return value
+        return retry
 
     def decorator(func):
         if inspect.isasyncgenfunction(func):
@@ -309,6 +320,7 @@ def running(retry: int = 0) -> Callable:
                         yield item
                     return
 
+                retry = retries_for(client)
                 for attempt in range(retry + 1):
                     has_yielded = False
                     try:
@@ -347,6 +359,7 @@ def running(retry: int = 0) -> Callable:
             if getattr(client, "_initializing", False):
                 return await func(client, *args, **kwargs)
 
+            retry = retries_for(client)
             for attempt in range(retry + 1):
                 try:
                     await _init_client(client)

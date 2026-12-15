@@ -25,6 +25,7 @@ import io
 import itertools
 import json
 import os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
 import random
 import re
 import shutil
@@ -1177,8 +1178,10 @@ def aw_blocking():
                 continue
             if coro and isinstance(ch, ast.Call) and isinstance(ch.func, ast.Name) and ch.func.id in watched:
                 sync_calls.append(f"{coro}:{ch.func.id}@{ch.lineno}")
+            # not file locks: pool.acquire (async context), inner.acquire (an asyncio.Lock, awaited through
+            # wait_for in chat_lock_async), sticky.acquire (the in-memory sticky chat table: no I/O, no wait)
             if coro and isinstance(ch, ast.Call) and isinstance(ch.func, ast.Attribute) and ch.func.attr == "acquire" \
-                    and ast.unparse(ch.func.value) != "pool":
+                    and ast.unparse(ch.func.value) not in ("pool", "inner", "sticky"):
                 sync_calls.append(f"{coro}:{ast.unparse(ch.func)}@{ch.lineno}")
             if coro and _is_filelock_with(ch):
                 sync_calls.append(f"{coro}:with FileLock@{ch.lineno}")
@@ -2443,17 +2446,37 @@ def lock_order():
         "atomic_write takes no lock": not any(isinstance(x, ast.Name) and x.id in takers for x in ast.walk(funcs["atomic_write"])),
     }
     expect = {
-        "with FileLock blocks": [("persist_cookies", "COOKIE_LOCK"), ("save_cookies_file", "COOKIE_LOCK")],
+        # Core phase: BACKOFF_LOCK (backoff_trip) and SESSION_LOCK (save_session, drop_session) are leaf
+        # locks in sync `with` blocks like COOKIE_LOCK
+        "with FileLock blocks": [("backoff_trip", "BACKOFF_LOCK"), ("drop_session", "SESSION_LOCK"),
+                                 ("persist_cookies", "COOKIE_LOCK"), ("save_cookies_file", "COOKIE_LOCK"),
+                                 ("save_session", "SESSION_LOCK")],
         "their bodies are sync and take no lock": True,
-        "try_acquire call sites": ["__aenter__", "acquire", "busy_slots", "refresh_session", "remove", "run_log"],
+        # signin_turn polls SIGNIN_LOCK (try_acquire) and gives up after SIGNIN_WAIT
+        # Integration phase: the per-chat edit lock ChatLock (its own class, one file per chat id) polls
+        # try_acquire in ChatLock.acquire / acquire_async, and the record pruner only try_acquires (a busy
+        # chat is skipped). It is always the OUTERMOST lock of an edit job (taken before the pool and the
+        # account slot) and nothing takes it while holding another lock, so it adds no cycle.
+        "try_acquire call sites": ["__aenter__", "acquire", "acquire", "acquire_async", "busy_slots", "prune",
+                                   "refresh_session", "remove", "run_log", "signin_turn"],
         # LOG_TURN is a threading.Lock, not a file lock: run_log takes it so that two worker threads of
-        # one process never poll the log's file lock against each other
-        "blocking acquire call sites": [("__enter__", "self.acquire"), ("run_log", "LOG_TURN.acquire")],
-        "FileLock constructions": [("__aenter__", "SLOT_DIR / f'slot{i}.lock'"), ("busy_slots", "SLOT_DIR / f'slot{i}.lock'"),
+        # one process never poll the log's file lock against each other. pace_reserve takes PACE_LOCK with a
+        # 10 s timeout, holds nothing else and its holder only rewrites pace.json
+        # chat_lock: ChatLock.acquire with EDIT_WAIT (outermost, see above); chat_lock_async: an asyncio.Lock
+        # per chat id inside one process (awaited under wait_for); sticky.acquire: the in-memory sticky
+        # chat table, no file and no wait
+        "blocking acquire call sites": [("__enter__", "self.acquire"), ("__enter__", "self.acquire"),
+                                        ("chat_lock", "lock.acquire"), ("chat_lock_async", "inner.acquire"),
+                                        ("one", "sticky.acquire"), ("pace_reserve", "lock.acquire"),
+                                        ("run_log", "LOG_TURN.acquire")],
+        "FileLock constructions": [("__aenter__", "SLOT_DIR / f'slot{i}.lock'"), ("backoff_trip", "BACKOFF_LOCK"),
+                                   ("busy_slots", "SLOT_DIR / f'slot{i}.lock'"), ("drop_session", "SESSION_LOCK"),
+                                   ("pace_reserve", "PACE_LOCK"),
                                    ("persist_cookies", "COOKIE_LOCK"), ("refresh_session", "ROTATE_LOCK"),
                                    ("remove", "trash_path(cid).with_suffix('.lock')"),
                                    ("run_log", "RUN_LOG.with_name(RUN_LOG.name + '.lock')"),
-                                   ("save_cookies_file", "COOKIE_LOCK")],
+                                   ("save_cookies_file", "COOKIE_LOCK"), ("save_session", "SESSION_LOCK"),
+                                   ("signin_turn", "SIGNIN_LOCK")],
         "acquire default timeout": 5,
         "atomic_write takes no lock": True,
     }
@@ -2493,7 +2516,9 @@ def lock_order():
                       f"waits for nothing longer than that 1 s poll; the single "
                       f"blocking file lock acquire is FileLock.__enter__ with the default 5 s timeout. Argument: a wait-for edge "
                       f"can only point at COOKIE_LOCK or the log lock, and a holder of either never waits for a lock, so "
-                      f"the wait-for graph has no cycle; the only nesting is ROTATE_LOCK then COOKIE_LOCK (refresh_session "
+                      f"the wait-for graph has no cycle (Core phase: BACKOFF_LOCK, SESSION_LOCK and PACE_LOCK are leaf locks "
+                      f"whose holders wait for nothing; SIGNIN_LOCK is only polled, and its holder, a page-load "
+                      f"sign-in, waits only for those leaf locks); the only nesting is ROTATE_LOCK then COOKIE_LOCK (refresh_session "
                       f"waits for persist_cookies, which runs in a worker thread). Held locks traced per thread. "
                       f"Traced run (5 jobs + refresh_session + busy_slots + save_cookies_file + Pool.close): "
                       f"{len(TLock.blocking)} blocking acquires, all on cookies.lock; 0 acquisitions attempted while "

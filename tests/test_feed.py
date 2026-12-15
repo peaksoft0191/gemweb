@@ -2,9 +2,11 @@
 Fake cookie values only, no network; the private folder is a fresh temp folder."""
 import asyncio
 import base64
+import re
 import hashlib
 import json
 import os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
 import shutil
 import struct
 import subprocess
@@ -135,6 +137,112 @@ def host_checks():
     check("Send now in the extension lets Chrome take over again",
           replies[0].get("ok") is True and saved().get("source") == gemweb.FEED_SOURCE
           and saved()["cookies"]["__Secure-1PSIDTS"] == SECRET + "ts-302", f"{replies}")
+
+
+def owner_checks():
+    """Two browsers or profiles with the extension: only the owner's automatic hand-overs count."""
+    P1, P2 = "profile-one-0001", "profile-two-0002"
+    feed_log = gemweb.PRIVATE / "logs" / "chrome_feed.jsonl"
+
+    def owner():
+        return gemweb.FEED_OWNER.read_text(encoding="utf-8") if gemweb.FEED_OWNER.exists() else None
+
+    def last_log():
+        return json.loads(feed_log.read_text(encoding="utf-8").splitlines()[-1])
+
+    try:
+        gemweb.FEED_OWNER.unlink()
+    except OSError:
+        pass
+    replies, _, _, _ = host({"type": "cookies", "reason": "button", "profile": P1, "cookies": jar("400", psid="C")})
+    check("a hand-over with a profile id makes that profile the owner",
+          replies[0].get("ok") is True and owner() == P1 and saved()["cookies"]["__Secure-1PSID"] == SECRET + "psid-C",
+          f"{replies}")
+    held = gemweb.tab_rate_limit(7, source="download")
+    replies, _, _, _ = host({"type": "accounts", "profile": P1, "refresh": True})
+    reply = replies[0]
+    check("the account menu reports its local pause with an accurate deadline and no account-wide claim",
+          reply.get("ok") is False and "account lookup" in reply.get("error", "")
+          and abs(reply.get("paused_until", 0) - held["until"] * 1000) < 1
+          and "every gemweb run" not in reply.get("error", "") and gemweb.backoff_state() == held)
+    quota = gemweb.tab_rate_limit(usage=True)
+    copies = [gemweb.tab_rate_limit(120, source=label) for label in (None, "download", "page")]
+    check("local copies preserve an explicit usage wait, reason and backoff level",
+          all(after == quota for after in copies) and quota["until"] - time.time() > 3595)
+    gemweb.BACKOFF_FILE.unlink()  # synthetic timer under the suite's temporary root
+    before, seen_before = gemweb.COOKIES.read_bytes(), gemweb.FEED_SEEN.stat().st_mtime_ns
+    time.sleep(0.02)
+    replies, _, _, everything = host(
+        *[{"type": "cookies", "reason": r, "profile": P2, "cookies": jar("401", psid="D")}
+          for r in ("timer", "refreshed", "startup", "updated")])
+    check("another profile's automatic hand-overs (timer, refreshed, startup, a reload or update) are refused "
+          "and change nothing, not even the last-seen time",
+          len(replies) == 4 and all(r.get("ok") is False and r.get("other") is True and "Send now here" in r["error"]
+                                    and "another browser" in r["error"] for r in replies)
+          and gemweb.COOKIES.read_bytes() == before and owner() == P1
+          and gemweb.FEED_SEEN.stat().st_mtime_ns == seen_before and SECRET.encode() not in everything, f"{replies}")
+    replies, _, _, _ = host({"type": "accounts", "profile": P2},
+                            {"type": "set_account", "number": 0, "address": "x@example.com", "profile": P2},
+                            {"type": "set_account", "number": 0, "address": "x@example.com", "profile": P1})
+    check("another profile's account menu is refused (it would show and change the owner's accounts); the owner's "
+          "own menu is not",
+          [r.get("other") for r in replies[:2]] == [True, True] and replies[2].get("other") is not True
+          and replies[2].get("ok") is False and "another browser" not in replies[2].get("error", "")
+          and gemweb.saved_pin() is None, f"{replies}")
+    check("gemweb counts the refused hand-overs (doctor tells you about the other browser or profile)",
+          gemweb.feed_refused() >= 4, str(gemweb.feed_refused()))
+    replies, _, _, _ = host({"type": "cookies", "reason": "button", "profile": P2, "cookies": jar("402", psid="D")})
+    check("Send now in the other profile switches the owner and saves its sign-in; the log notes the switch, and "
+          "doctor stops counting the refusals from before it",
+          replies[0].get("ok") is True and replies[0].get("new_signin") is True and owner() == P2
+          and saved()["cookies"]["__Secure-1PSID"] == SECRET + "psid-D" and last_log().get("profile_switch") is True
+          and gemweb.feed_refused() == 0, f"{replies} {last_log()} {gemweb.feed_refused()}")
+    now = int(time.time() * 1000)
+    replies, _, _, _ = host({"type": "cookies", "reason": "timer", "profile": P2, "at": now + 5000, "cookies": jar("403", psid="D")},
+                            {"type": "cookies", "reason": "button", "profile": P1, "at": now, "cookies": jar("404", psid="C")})
+    check("a take-over whose read is older than the owner's last one still switches (only the owner's own reads "
+          "can be out of date)",
+          [r.get("ok") for r in replies] == [True, True] and not replies[1].get("stale") and owner() == P1
+          and saved()["cookies"]["__Secure-1PSIDTS"] == SECRET + "ts-404", f"{replies}")
+    replies, _, _, _ = host({"type": "cookies", "reason": "timer", "profile": P2, "cookies": jar("405", psid="D")},
+                            {"type": "cookies", "reason": "installed", "profile": P2, "cookies": jar("406", psid="D")})
+    check("then the other profile's timer is refused, and a fresh install there takes the feed",
+          replies[0].get("other") is True and replies[1].get("ok") is True and owner() == P2
+          and saved()["cookies"]["__Secure-1PSIDTS"] == SECRET + "ts-406", f"{replies}")
+    replies, _, _, _ = host(*[{"type": "cookies", "reason": r, "profile": p, "cookies": jar("407", psid="E")}
+                              for r, p in (("timer", None), ("button", None), ("installed", None),
+                                           ("timer", "../../x"), ("button", "a" * 65))])
+    check("an extension without a valid profile id (an older copy, or a malformed id) never feeds or takes over "
+          "while there is an owner, and is told to reload",
+          all(r.get("other") is True and "older copy" in r["error"] for r in replies) and owner() == P2
+          and saved()["cookies"]["__Secure-1PSID"] == SECRET + "psid-D", f"{replies}")
+    gemweb.save_cookies_file({"__Secure-1PSID": SECRET + "psid-F", "__Secure-1PSIDTS": SECRET + "ts-f"})
+    hand = gemweb.COOKIES.read_bytes()
+    replies, _, _, _ = host({"type": "cookies", "reason": "timer", "profile": P1, "cookies": jar("408", psid="C")})
+    check("while a sign-in saved by hand is in use, a non-owner is told that (not 'another browser')",
+          replies[0].get("paused") is True and "saved by hand" in replies[0]["error"] and gemweb.COOKIES.read_bytes() == hand,
+          f"{replies}")
+    replies, _, _, _ = host({"type": "cookies", "reason": "button", "profile": P2, "cookies": jar("409", psid="D")})
+    gemweb.FEED_OWNER.unlink()
+    replies, _, _, _ = host({"type": "cookies", "reason": "timer", "profile": P1, "cookies": jar("410", psid="C")},
+                            {"type": "cookies", "reason": "timer", "profile": P2, "cookies": jar("411", psid="D")})
+    check("with no owner yet (first hand-overs after an update), the browser that already holds gemweb's sign-in "
+          "claims the feed and the other one is refused",
+          replies[0].get("other") is True and replies[1].get("ok") is True and owner() == P2
+          and saved()["cookies"]["__Secure-1PSID"] == SECRET + "psid-D", f"{replies}")
+    gemweb.FEED_OWNER.write_text("not a valid id!", encoding="utf-8")
+    replies, _, _, _ = host({"type": "cookies", "reason": "timer", "profile": P2, "cookies": jar("412", psid="D")})
+    check("an owner file without a valid id counts as no owner (the feed never locks itself out)",
+          replies[0].get("ok") is True and owner() == P2, f"{replies}")
+    gemweb.FEED_OWNER.unlink()
+    gemweb.FEED_OWNER.mkdir()  # unreadable as a file: any read error but "missing" must refuse, never let in
+    replies, _, _, _ = host({"type": "cookies", "reason": "timer", "profile": P2, "cookies": jar("413", psid="D")},
+                            {"type": "set_account", "number": 0, "address": "x@example.com", "profile": P1})
+    gemweb.FEED_OWNER.rmdir()
+    check("an owner file that cannot be read refuses instead of letting every profile in",
+          [r.get("ok") for r in replies] == [False, False]
+          and all(r.get("error", "").startswith(("could not save (", "failed (")) for r in replies)
+          and saved()["cookies"]["__Secure-1PSIDTS"] == SECRET + "ts-412", f"{replies}")
 
 
 class Jar:
@@ -306,16 +414,41 @@ def extension_checks():
     der = base64.b64decode(manifest["key"])
     ext_id = "".join(chr(ord("a") + int(c, 16)) for c in hashlib.sha256(der).hexdigest()[:32])
     check("the manifest key gives exactly the extension id the helper allows", ext_id == gemweb.FEED_EXTENSION_ID, ext_id)
-    check("the extension asks only for cookies, native messaging, alarms and storage, on google.com; no content "
-          "scripts, no web pages it exposes",
-          sorted(manifest["permissions"]) == ["alarms", "cookies", "nativeMessaging", "storage"]
-          and manifest["host_permissions"] == ["*://gemini.google.com/*", "*://google.com/*"]
+    check("the extension asks only for cookies, native messaging, alarms, storage and (tab mode) script injection, "
+          "on the existing Google hosts including the verification path; no tabs permission, content scripts or exposed pages",
+          sorted(manifest["permissions"]) == ["alarms", "cookies", "nativeMessaging", "scripting", "storage"]
+          and manifest["host_permissions"] == ["https://gemini.google.com/*", "https://www.google.com/sorry/*",
+                                              "*://google.com/*"]
           and "content_scripts" not in manifest
           and "web_accessible_resources" not in manifest and "externally_connectable" not in manifest)
-    code = "".join((EXT / f).read_text(encoding="utf-8") for f in ("background.js", "popup.js", "popup.html"))
-    banned = [w for w in ("fetch(", "XMLHttpRequest", "WebSocket", "sendBeacon", "eval(", "innerHTML", "http://", "https://*")
-              if w in code]
-    check("the extension makes no network request and builds no HTML from data", not banned, str(banned))
+    names = ("background.js", "popup.js", "popup.html", "bridge.js", "selectors.js", "content.js")
+    src = {f: (EXT / f).read_text(encoding="utf-8") if (EXT / f).is_file() else None for f in names}
+    check("the extension has its feed files and the tab mode files (bridge.js, selectors.js, content.js)",
+          all(v is not None for v in src.values()), str([f for f, v in src.items() if v is None]))
+    src = {f: v or "" for f, v in src.items()}
+    banned = [f"{f}: {w}" for f, code in src.items()
+              for w in ("XMLHttpRequest", "WebSocket", "sendBeacon", "eval(", "innerHTML", "http://", "https://*",
+                        "document.cookie") if w in code]
+    # The 1.6.2 page driver measures a local blob and can download the original or the display copy.
+    # Name the permitted targets and check their guards instead of allowing an arbitrary call count.
+    banned += [f"{f}: fetch(" for f, code in src.items()
+               if f != "content.js" and re.search(r"\bfetch\s*\(", code)]
+    page = src["content.js"]
+    calls = re.findall(r"\bfetch\s*\(\s*([^,)]*)", page)
+    if calls != ["i.real", "nxt", "url"]:
+        banned.append("unexpected page fetch targets")
+    for guard, call in [(r"const blobs = images.filter(i => /^blob:/i.test(i.real));", "win.fetch(i.real)"),
+                        ("if (!onPictureHost(u)) throw", "win.fetch(nxt,"),
+                        ("if (!allowed) throw new Error", "win.fetch(url,")]:
+        if not 0 <= page.rfind(guard, 0, page.find(call)) < page.find(call):
+            banned.append("missing guard for " + call)
+    banned += [f"{f}: chrome.cookies" for f, code in src.items() if f != "background.js" and "chrome.cookies" in code]
+    # tab mode opens the Gemini app page only: its two address builders, and the host check of the page fetch
+    gemini = len(re.findall(r"https://gemini\.google\.com/(?:app|u/)", src["bridge.js"]))
+    banned += [f"{f}: https://" for f, n in (("bridge.js", gemini), ("selectors.js", 0), ("content.js", 1))
+               if src[f].count("https://") > n]
+    check("only the page driver fetches pictures, with guarded targets, no HTML built from data "
+          "and cookie access confined to background.js", not banned, str(banned))
     harness = r"""
 const fs = require("fs");
 const calls = {native: [], stored: [], badge: []};
@@ -327,7 +460,7 @@ global.chrome = {
     sendNativeMessage: async (host, msg) => { calls.native.push({host, msg}); return {ok: true, count: msg.cookies.length, session: "abcd1234", changed: 1}; }},
   cookies: {onChanged: on("changed"), getAll: async q => { calls.query = q; return cookies; }},
   alarms: {get: async () => null, create: async (n, o) => { calls.alarm = [n, o]; }, onAlarm: on("alarm")},
-  storage: {local: {set: async o => { calls.stored.push(o); }}},
+  storage: {local: {get: async () => ({}), set: async o => { calls.stored.push(o); }}},
   action: {setBadgeText: async o => calls.badge.push(o.text), setBadgeBackgroundColor: async () => {}},
 };
 eval(fs.readFileSync(process.argv[2], "utf8"));
@@ -363,27 +496,82 @@ eval(fs.readFileSync(process.argv[2], "utf8"));
     native, stored = calls["native"], calls["stored"]
     sent = native[0]["msg"]["cookies"] if native else []
     check("the extension reads the cookies Chrome sends to gemini.google.com and hands google.com ones to "
-          "com.gemweb.cookies, the more specific host last; an alarm of 10 minutes is set",
+          "com.gemweb.cookies, the more specific host last; an alarm of 60 minutes is set",
           calls.get("query") == {"url": "https://gemini.google.com/app"} and native
           and all(n["host"] == "com.gemweb.cookies" for n in native)
           and [c["domain"] for c in sent if c["name"] == "OSID"] == [".google.com", "gemini.google.com"]
           and "X" not in [c["name"] for c in sent] and calls["alarm"][0] == "feed"
-          and calls["alarm"][1]["periodInMinutes"] == 10, str(calls)[:300])
+          and calls["alarm"][1]["periodInMinutes"] == 60, str(calls)[:300])
     check("cookie changes: only the session cookies count, the overwrite half is skipped, and a burst gives "
           "one hand-over",
           [n["msg"]["reason"] for n in native] == ["timer", "refreshed"], str([n["msg"]["reason"] for n in native]))
     check("each hand-over carries the time the cookies were read",
           all(isinstance(n["msg"].get("at"), (int, float)) and n["msg"]["at"] > 0 for n in native))
+    ids = {n["msg"].get("profile") for n in native}
+    check("every hand-over carries this profile's id, made once and kept in the extension's storage",
+          len(ids) == 1 and re.fullmatch(r"[A-Za-z0-9-]{8,64}", next(iter(ids)) or "")
+          and [s for s in stored if "profile" in s] == [{"profile": next(iter(ids))}], f"{ids} {stored[:2]}")
+    install_checks()
     check("PSIDTS not renewed yet: nothing is sent, the badge shows a wait mark (not !), the status says Chrome "
           "has not refreshed it, and holds no value",
           len(native) == 2 and stored[-1]["status"]["ok"] is False and stored[-1]["status"].get("wait") is True
           and calls["badge"][-1] == "\u2026" and SECRET not in json.dumps(stored), str(stored[-1])[:200])
 
 
+def install_checks():
+    """onInstalled: a fresh install takes the feed over, a reload or an update does not."""
+    harness = r"""
+const fs = require("fs");
+const native = [];
+const listeners = {};
+const store = {profile: "kept-id-12345678"};
+const on = name => ({addListener: f => { listeners[name] = f; }});
+global.chrome = {
+  runtime: {id: "me", onInstalled: on("installed"), onStartup: on("startup"), onMessage: on("message"),
+    sendNativeMessage: async (host, msg) => { native.push(msg); return {ok: false, other: true, error: "gemweb takes its sign-in from another browser."}; }},
+  cookies: {onChanged: on("changed"), getAll: async () => [
+    {name: "__Secure-1PSID", value: "v", domain: ".google.com"}, {name: "__Secure-1PSIDTS", value: "v", domain: ".google.com"}]},
+  alarms: {get: async () => ({}), create: async () => {}, onAlarm: on("alarm")},
+  storage: {local: {get: async k => ({[k]: store[k]}), set: async o => { Object.assign(store, o); }}},
+  action: {setBadgeText: async o => { store.badge = o.text; }, setBadgeBackgroundColor: async o => { store.colour = o.color; }},
+};
+eval(fs.readFileSync(process.argv[2], "utf8"));
+(async () => {
+  for (const reason of ["install", "update", "chrome_update"]) {
+    listeners.installed({reason});
+    await new Promise(r => setTimeout(r, 20));
+  }
+  const accounts = await new Promise(r => listeners.message({cmd: "accounts", refresh: false}, {id: "me"}, r));
+  const pushed = await new Promise(r => listeners.message({cmd: "push"}, {id: "me"}, r));
+  await new Promise(r => setTimeout(r, 20));
+  console.log(JSON.stringify({native, store, accounts, pushed}));
+})();
+"""
+    probe = ROOT / "install_harness.js"
+    probe.write_text(harness, encoding="utf-8")
+    p = subprocess.run(["node", str(probe), str(EXT / "background.js")], capture_output=True, text=True,
+                       encoding="utf-8", timeout=30)
+    try:
+        out = json.loads(p.stdout.strip().splitlines()[-1])
+    except Exception:
+        check("install harness ran", False, p.stdout[-300:] + p.stderr[-300:])
+        return
+    reasons = [m.get("reason") for m in out["native"] if m.get("type") == "cookies"]
+    check("a fresh install sends 'installed' (takes over); an extension reload/update or a Chrome update sends "
+          "'updated' (does not); Send now in the popup sends 'button'",
+          reasons == ["installed", "updated", "updated", "button"], str(reasons))
+    check("an id already in storage is reused, also for the account menu; a refused hand-over shows a grey '-' badge",
+          all(m.get("profile") == "kept-id-12345678" for m in out["native"])
+          and any(m.get("type") == "accounts" for m in out["native"]) and out["store"].get("badge") == "-"
+          and out["store"].get("colour") == "#666666" and out["pushed"].get("other") is True,
+          str(out)[:300])
+
+
 if __name__ == "__main__":
     gemweb.log = lambda msg: None
     try:
         host_checks()
+        owner_checks()
         asyncio.run(mode_checks())
         setup_checks()
         extension_checks()

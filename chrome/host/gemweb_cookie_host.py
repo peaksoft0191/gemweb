@@ -3,15 +3,23 @@
 Chrome starts this program when the extension (and only that extension: see allowed_origins in
 com.gemweb.cookies.json) sends a message. Each message is a 4-byte little-endian length plus JSON
 on stdin; each reply goes back the same way on stdout. It saves the cookies through gemweb's own
-save (lock + atomic write) into the private folder, marks them as fed by Chrome, and answers with
+save (lock + atomic write) into the private folder, marks them as fed by the extension, and answers with
 counts and a short fingerprint only. No cookie value is ever printed, logged or sent back.
 
 The popup's account menu asks it too: "accounts" answers the Google accounts the saved sign-in
 holds (the last list, or a fresh look: a few seconds), "set_account" makes one of them gemweb's
-default and pins its address. Addresses go back to the extension only, never to a log."""
+default and pins its address. Addresses go back to the extension only, never to a log.
+
+One browser profile owns the feed (Chrome, Brave and other Chromium browsers can all load the
+extension): each profile's extension sends its own random id, and only the owner's automatic
+hand-overs count. Send now or a fresh install in another profile makes that profile the owner; until
+then its hand-overs and account changes are refused, so two browsers or profiles can never take
+turns replacing each other's sign-in."""
 import asyncio
 import json
+import math
 import os
+import re
 import struct
 import sys
 import time
@@ -62,6 +70,45 @@ def feed_log(entry):
 
 
 TAKE_OVER = ("button", "installed")  # a click or a fresh install: Chrome takes over again
+PROFILE_ID = re.compile(r"[A-Za-z0-9-]{8,64}")
+OTHER = ("gemweb takes its sign-in from another browser or browser profile. Click Send now here to use "
+         "this one instead.")
+OLD_EXT = ("This browser runs an older copy of the gemweb extension. Reload it on the extensions page "
+           "(chrome://extensions or brave://extensions), then click Send now.")
+
+
+def profile_of(msg):
+    """The sending profile's id, or None (an older extension, or a malformed id)."""
+    p = msg.get("profile") if isinstance(msg, dict) else None
+    return p if isinstance(p, str) and PROFILE_ID.fullmatch(p) else None
+
+
+def feed_owner():
+    """The owner's id; None when there is none yet (or the file holds no valid id). Any other read
+    error is raised: the helper then refuses instead of letting every profile in."""
+    try:
+        v = gemweb.read_text(gemweb.FEED_OWNER).strip()
+    except FileNotFoundError:
+        return None
+    return v if PROFILE_ID.fullmatch(v) else None
+
+
+def set_owner(profile):
+    if profile is None:
+        try:
+            gemweb.FEED_OWNER.unlink()
+        except OSError:
+            pass
+    else:
+        gemweb.atomic_write(gemweb.FEED_OWNER, profile)
+
+
+def not_owner_reply(msg):
+    """The refusal for a profile that does not own the feed, or None when it may go on."""
+    owner = feed_owner()
+    if owner is None or profile_of(msg) == owner:
+        return None
+    return {"ok": False, "other": True, "error": OLD_EXT if profile_of(msg) is None else OTHER}
 
 
 def current_file():
@@ -103,9 +150,20 @@ def accounts_reply(refresh=False):
     if seen and 0 <= time.time() - seen[0] < gemweb.ACCOUNTS_FRESH:
         at, found = seen
     else:
+        def paused(state):
+            when = time.strftime("%H:%M:%S", time.localtime(math.ceil(state["until"])))
+            return {"ok": False, "paused_until": math.ceil(state["until"] * 1000),
+                    "error": f"3gen paused account lookup until {when} local time. "
+                             "This timer applies to 3gen. Manual Gemini may still work."}
+        hold = gemweb.backoff_state()
+        if hold:
+            return paused(hold)
         try:
             found = asyncio.run(gemweb.scan_accounts())
-        except Exception as e:  # signed out, offline: the same plain words gemweb itself uses
+        except Exception as e:  # the pause can begin after the menu opens
+            hold = gemweb.backoff_state()
+            if hold:
+                return paused(hold)
             raise LookupError(gemweb.classify(e)[1]) from None
         if not found:
             raise LookupError("the Gemini page showed no account address")
@@ -117,6 +175,10 @@ def accounts_reply(refresh=False):
 
 def handle(msg):
     kind = msg.get("type") if isinstance(msg, dict) else None
+    if kind in ("accounts", "set_account"):
+        refused = not_owner_reply(msg)  # its menu would show and change another profile's sign-in
+        if refused:
+            return refused
     if kind == "accounts":
         return accounts_reply(refresh=msg.get("refresh") is True)
     if kind == "set_account":
@@ -133,39 +195,79 @@ def handle(msg):
     # the same filter as a cookie export file: text names and values, google.com domains only
     cookies = gemweb.parse_cookie_text(json.dumps(items))
     if "__Secure-1PSID" not in cookies:
-        return {"ok": False, "error": "this Chrome profile is not signed in to Google"}
+        return {"ok": False, "error": "this browser profile is not signed in to Google"}
     if "__Secure-1PSIDTS" not in cookies:
         return {"ok": False, "error": "Chrome has not refreshed the Google session yet; it is sent when it does"}
     session = gemweb.fingerprint(cookies)
+    profile = profile_of(msg)
     entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": reason, "count": len(cookies), "session": session}
     # compare and write under one lock: two hand-overs started close together cannot reorder
     with gemweb.FileLock(gemweb.COOKIE_LOCK):
         before, source, rotated_at, fed_at = current_file()
         seen = seen_at()
-        if source != gemweb.FEED_SOURCE and before and seen is not None and rotated_at > seen                 and reason not in TAKE_OVER:
+        owner = feed_owner()
+        taking_over = reason in TAKE_OVER
+        refused = {"ok": False, "other": True, "count": len(cookies), "session": session, "error": OTHER}
+        if owner is not None and profile is None:  # an extension from before profile ids: never the owner
+            feed_log({**entry, "other_profile": True, "old_extension": True})
+            return {**refused, "error": OLD_EXT}
+        if source != gemweb.FEED_SOURCE and before and seen is not None and rotated_at > seen \
+                and not taking_over:  # a hand-saved sign-in: true for every browser, so it is said first
             feed_log({**entry, "paused": True})
             return {"ok": False, "paused": True, "count": len(cookies), "session": session,
                     "error": "A sign-in saved by hand is in use. Click Send now to let Chrome take over again."}
-        if at is not None and source == gemweb.FEED_SOURCE and at < fed_at:
-            feed_log({**entry, "stale": True})
+        if owner is not None and profile != owner and not taking_over:
+            feed_log({**entry, "other_profile": True})
+            return refused
+        if owner is None and profile is not None and not taking_over and before \
+                and source == gemweb.FEED_SOURCE and gemweb.fingerprint(before) != session:
+            # no owner yet (the first hand-overs after an update): the browser that already holds
+            # gemweb's sign-in claims the feed; another one has to click Send now
+            feed_log({**entry, "other_profile": True})
+            return refused
+        switching = profile != owner
+        if at is not None and source == gemweb.FEED_SOURCE and at < fed_at and not switching:
+            feed_log({**entry, "stale": True})  # only the owner's own reads can be out of date
             return {"ok": True, "count": len(cookies), "session": session, "changed": 0, "stale": True}
+        switched = owner is not None and switching
         changed = sorted(k for k in set(cookies) | set(before) if cookies.get(k) != before.get(k))
         if changed or source != gemweb.FEED_SOURCE:
             now = time.time()
             gemweb.atomic_write(gemweb.COOKIES, json.dumps(
                 {"cookies": cookies, "rotated_at": now, "source": gemweb.FEED_SOURCE, "fed_at": at or now},
                 indent=2))
+        if switching:
+            set_owner(profile)  # first hand-over, or a take-over by click or install; after the cookies
         gemweb.atomic_write(gemweb.FEED_SEEN, str(time.time()))  # gemweb and doctor read the time of it
     new_signin = gemweb.fingerprint(before) != session if before else None
-    feed_log({**entry, "changed": changed[:40], "new_signin": new_signin})
+    feed_log({**entry, "changed": changed[:40], "new_signin": new_signin, **({"profile_switch": True} if switched else {})})
     return {"ok": True, "count": len(cookies), "session": session, "changed": len(changed),
             "new_signin": bool(new_signin)}
+
+
+def bridge_mode(msg, stdin, stdout):
+    """Tab mode: the extension opened a lasting port and said bridge_hello first. Only the profile
+    that owns the feed (or any profile while there is no owner yet) gets the bridge; the bridge
+    itself lives in tab_bridge_host.py and never sees a cookie."""
+    try:
+        owner = feed_owner()
+        refused = owner is not None and profile_of(msg) != owner
+        error = OLD_EXT if profile_of(msg) is None else OTHER
+    except BaseException as e:  # an owner file that cannot be read refuses, as it does for hand-overs
+        refused, error = True, f"failed ({type(e).__name__})"
+    if refused:
+        send_message(stdout, {"type": "bridge_refused", "code": "not_owner", "error": error})
+        return 0
+    sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I leaves the script's folder out
+    import tab_bridge_host
+    return tab_bridge_host.run(msg, stdin, stdout)
 
 
 def main():
     binary_stdio()
     stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
     sys.stdout = sys.stderr  # nothing but framed replies may reach the real stdout
+    first = True
     while True:
         try:
             msg = read_message(stdin)
@@ -174,6 +276,9 @@ def main():
             return 1
         if msg is None:
             return 0
+        if first and isinstance(msg, dict) and msg.get("type") == "bridge_hello":
+            return bridge_mode(msg, stdin, stdout)  # until the extension closes the port
+        first = False
         try:
             reply = handle(msg)
         except LookupError as e:  # a plain answer for the popup

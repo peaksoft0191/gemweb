@@ -3,6 +3,7 @@ Fake clients only: no network, and the private folder is a fresh temp folder."""
 import asyncio
 import json
 import os
+os.environ.setdefault("GEMWEB_RETRY_WAITS", "0")  # no wait before a retry in this suite
 import shutil
 import sys
 import tempfile
